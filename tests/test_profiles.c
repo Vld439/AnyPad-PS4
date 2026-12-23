@@ -381,6 +381,17 @@ static void test_generic(void)
     }
 }
 
+static void test_x360_rumble(void)
+{
+    static const uint8_t want[8] = { 0x00, 0x08, 0x00, 200, 40, 0x00, 0x00, 0x00 };
+    pad_output o = { .strong = 200, .weak = 40, .r = 9, .player = 1 };
+    uint8_t b[8];
+
+    memset(b, 0xEE, sizeof b);
+    CHECK(x360_rumble_report(&o, b, sizeof b) == 8 && memcmp(b, want, 8) == 0);
+    CHECK(x360_rumble_report(&o, b, 7) == 0);
+}
+
 static void test_ds3(void)
 {
     const pad_profile *p = profile_find(0x054C, 0x0268);
@@ -430,6 +441,7 @@ int main(void)
     test_switch();
     test_generic();
     test_ds3();
+    test_x360_rumble();
     printf(g_fail ? "%d check(s) failed\n" : "all profile checks passed\n", g_fail);
     return g_fail != 0;
 }

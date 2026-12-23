@@ -10,6 +10,8 @@ Probado en una PS4 con firmware 13.52. ✅ probado · ⚠️ implementado, sin p
 | GameSir Kaleid Flux | `3537:1097` | HID, GameSir profile (report `0x05`) | ✅ |
 | GameSir G8 Plus, Xbox 360 mode | `3537:1014` | Xbox 360 (XInput) | ✅ |
 | GameSir G8 Plus, Switch mode | `057e:2009` | HID, Switch Pro profile (USB handshake, then a keep-alive every 500 ms or it drops) | ✅ |
+| Flydigi Vader Pro 2 | not reported / sin informar | USB, and the network controller through a phone / y mando por red desde un móvil | ✅ basic controls, reported by a user on 14.00 / controles básicos, según un usuario en 14.00 |
+| 8BitDo Pro 2 (wired / por cable) | not reported / sin informar | USB | ✅ basic controls, reported by a user on 14.00 / controles básicos, según un usuario en 14.00 |
 | Other Xbox 360 (XInput) controllers | class `ff/5d/01` | Xbox 360 (XInput) | ⚠️ |
 | Xbox One / Series (GIP) controllers | class `ff/47/d0` | GIP, powered on by AnyPad | ⚠️ |
 | Other HID controllers with a profile (Switch Pro, DualShock 4 clones by other brands…) | see `src/profiles.c` | their profile | ⚠️ |

@@ -590,6 +590,17 @@ static void switch_rumble_half(uint8_t *d, int amp)
     d[3] = (uint8_t)(low & 0xFF);
 }
 
+/* 00 08 00 <large motor> <small motor> 00 00 00 */
+int x360_rumble_report(const pad_output *o, uint8_t *b, int max)
+{
+    if (!o || max < 8) return 0;
+    memset(b, 0, 8);
+    b[1] = 0x08;
+    b[3] = o->strong;
+    b[4] = o->weak;
+    return 8;
+}
+
 /* Output report 0x10, 10 bytes: id, packet number, then the two motors: left
  * from the strong magnitude and right from the weak one, the way
  * hid-nintendo maps them. */

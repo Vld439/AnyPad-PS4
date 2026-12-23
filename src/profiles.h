@@ -74,6 +74,9 @@ int profile_class_is_gamepad(uint32_t class_of_device);
  * alike. Returns 10, or 0 if `max` is too small. */
 int switch_rumble_report(uint8_t *seq, const pad_output *out, uint8_t *buf, int max);
 
+/* The rumble report of an Xbox 360 (XInput) pad. Its length, 0 without room. */
+int x360_rumble_report(const pad_output *out, uint8_t *buf, int max);
+
 /* ---- generic HID (generic.c) ---- */
 
 extern const pad_profile generic_profile;

@@ -555,8 +555,27 @@ static int hid_report_desc(usb_dev_t *d, int iface, uint8_t *buf, int max)
     return U.ctrl(d->h, 0x81, 0x06, 0x2200, (uint16_t)iface, buf, (uint16_t)max, 500);
 }
 
-/* Sends what the console asked of the pad through its profile's output report:
- * rumble, and the light bar where the pad has one. Called from the reader
+/* A 360 pad's motors are sent again this often while they are on. */
+#define X360_REFRESH_MS 1000
+
+static int has_output(const usb_dev_t *d)
+{
+    return d->kind == KIND_X360 || (d->profile && d->profile->build_output);
+}
+
+static int refresh_ms(const usb_dev_t *d)
+{
+    return d->kind == KIND_X360 ? X360_REFRESH_MS : d->profile->rumble_refresh_ms;
+}
+
+static int build_out(usb_dev_t *d, const pad_output *o, uint8_t *buf, int max)
+{
+    if (d->kind == KIND_X360) return x360_rumble_report(o, buf, max);
+    return d->profile->build_output(d->pctx.bytes, o, buf, max);
+}
+
+/* Sends what the console asked of the pad: rumble (360 pads and profiles with
+ * an output report), and the light bar where the pad has one. Called from the reader
  * thread, which is also the one that takes the IN endpoint. */
 static void out_flush(usb_dev_t *d, long now)
 {
@@ -564,7 +583,7 @@ static void out_flush(usb_dev_t *d, long now)
     uint8_t buf[REPORT_MAX];
     int n;
 
-    if (!d->profile || !d->profile->build_output) return;
+    if (!has_output(d)) return;
     pthread_mutex_lock(&d->lock);
     if (!d->out_dirty) {
         pthread_mutex_unlock(&d->lock);
@@ -574,7 +593,7 @@ static void out_flush(usb_dev_t *d, long now)
     d->out_dirty = 0;
     pthread_mutex_unlock(&d->lock);
 
-    n = d->profile->build_output(d->pctx.bytes, &o, buf, sizeof buf);
+    n = build_out(d, &o, buf, sizeof buf);
     if (n <= 0) return;
     out_send(d, buf, n);
     pthread_mutex_lock(&d->lock);
@@ -629,6 +648,15 @@ static void dev_close(usb_dev_t *d)
         pthread_join(d->thread, NULL);
         d->thread_on = 0;
         pthread_mutex_destroy(&d->lock);
+        /* Nobody is left to stop the motors of a pad that stays plugged in. */
+        if (d->h && !d->gone && (d->out_last.strong || d->out_last.weak)) {
+            uint8_t buf[REPORT_MAX];
+            pad_output o = d->out_last;
+            int n;
+
+            o.strong = o.weak = 0;
+            if ((n = build_out(d, &o, buf, sizeof buf)) > 0) out_send(d, buf, n);
+        }
     }
     if (d->h) {
         U.release(d->h, d->iface);
@@ -878,7 +906,7 @@ void usb_pad_close(usb_pad_mgr_t *mgr)
     free(mgr);
 }
 
-/* What the console asks of the pad in `slot`: passed to its profile's output
+/* What the console asks of the pad in `slot`: made into its output
  * report, which the reader thread sends. A pad whose rumble stops by itself
  * gets it again every rumble_refresh_ms while the motors are on. Returns 1 if
  * a pad took it. */
@@ -886,6 +914,7 @@ int usb_pad_output(usb_pad_mgr_t *mgr, int slot, const pad_output *out)
 {
     int i;
     long now = now_ms();
+    pad_output want;
 
     if (!mgr || !out) return 0;
     for (i = 0; i < MAX_USB_DEVS; i++) {
@@ -893,13 +922,14 @@ int usb_pad_output(usb_pad_mgr_t *mgr, int slot, const pad_output *out)
         int due;
 
         if (!d->h || !d->active || d->slot != slot) continue;
-        if (!d->profile || !d->profile->build_output) return 0;
+        if (!has_output(d)) return 0;
+        want = *out;
+        if (d->kind == KIND_X360) want.r = want.g = want.b = want.player = 0;   /* motors only */
         pthread_mutex_lock(&d->lock);
-        due = d->out_dirty || memcmp(&d->out_last, out, sizeof *out) != 0 ||
-              ((out->strong || out->weak) && d->profile->rumble_refresh_ms > 0 &&
-               now - d->out_ms >= d->profile->rumble_refresh_ms);
+        due = d->out_dirty || memcmp(&d->out_last, &want, sizeof want) != 0 ||
+              ((want.strong || want.weak) && refresh_ms(d) > 0 && now - d->out_ms >= refresh_ms(d));
         if (due) {
-            d->out_want = *out;
+            d->out_want = want;
             d->out_dirty = 1;
         }
         pthread_mutex_unlock(&d->lock);

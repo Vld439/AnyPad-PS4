@@ -9,6 +9,22 @@ AnyPad PS4 is a port of [AnyPad PS5](https://codeberg.org/elmonomalva0/Any-Pad-p
 by elmonomalvad0. The history of AnyPad PS5 (0.1 to 0.9.5-beta) is in that
 project and in this repository's git history.
 
+## 0.3.3-beta
+
+The first three changes are Zirden14's (#5, #6, #7) and the rumble follows their #8; they tried theirs on a PS4 with firmware 14.00. This build itself has not been on a console yet.
+Los tres primeros cambios son de Zirden14 (#5, #6, #7) y la vibración sigue su #8; probó los suyos en una PS4 con firmware 14.00. Esta versión en sí aún no ha pasado por una consola.
+
+- Generic HID: a device whose descriptor names a mouse or a keyboard and no game controller is not taken for a pad.
+  HID genérico: un dispositivo cuyo descriptor indica un ratón o un teclado y ningún mando no se toma por un mando.
+- USB: a device left alone is looked at again when it comes back at the same address with other ids (2.4 GHz receivers that change when their pad is turned on).
+  USB: un dispositivo descartado se vuelve a examinar si reaparece en la misma dirección con otros ids (receptores de 2,4 GHz que cambian al encender su mando).
+- USB: a pad that sent a report while the console was settling gets its virtual pad when the settling ends, without waiting for the next report.
+  USB: un mando que envió un informe mientras la consola se asentaba recibe su mando virtual al terminar la espera, sin esperar al siguiente informe.
+- Rumble for Xbox 360 (XInput) pads by USB, which 0.3.2-beta left out. The motors of a USB pad are stopped when AnyPad lets it go.
+  Vibración en los mandos Xbox 360 (XInput) por USB, que la 0.3.2-beta dejaba fuera. Los motores de un mando USB se paran cuando AnyPad lo suelta.
+- Firmwares 14.02 and 14.04: built with the payload SDK that knows them. Not tried on those firmwares.
+  Firmwares 14.02 y 14.04: compilado con el SDK que los conoce. Sin probar en esos firmwares.
+
 ## 0.3.2-beta (16 November 2026 / 16 de noviembre de 2026)
 
 - **The allowlist patch puts one id in all six comparisons.** The list cycled the family's ids through the six sites, so half of the checks asked for an Edge and refused the DualSense (the Switch Pro never broke: its family has one id). Now the id the pad connects with is written in the six sites (`bt_patch_id()`), registration stops at the first id that answers, and the next id is offered every fourth retry. Tried on a 13.52: the DualSense attaches again, and rumble and the light bar go through `/api/bt/test` (`POST /api/bt/test?strong=&weak=&r=&g=&b=&ms=`).
@@ -44,8 +60,6 @@ project and in this repository's git history.
   Un icono propio (en la fila de multimedia y el README), en vez de una foto del mando de Sony; el README dice que el proyecto no es oficial.
 - Every release also brings the same file as `.bin`, for Payload Guest, which only lists `.bin` payloads.
   Cada versión trae también el mismo archivo como `.bin`, para Payload Guest, que solo muestra payloads `.bin`.
-- Generic HID: a device whose descriptor names a mouse or a keyboard and no game controller is not taken for a pad.
-  HID genérico: un dispositivo cuyo descriptor indica un ratón o un teclado y ningún mando no se toma por un mando.
 
 ## 0.2.1-beta (18 October 2026 / 18 octubre 2026)
 

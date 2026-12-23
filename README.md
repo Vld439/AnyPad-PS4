@@ -37,7 +37,7 @@ Probado en una PS4 con firmware 13.52. El Bluetooth de la consola funciona adem�
 | **GameSir Kaleid Flux** por USB | ✅ probado |
 | **GameSir G8 Plus** por USB, en su modo Xbox 360 o Switch | ✅ probado |
 | **Mando por red** desde el navegador de un móvil o PC | ✅ probado con un móvil real (GameSir y DualSense) |
-| Mandos de **Sony** (DualShock 4, DualSense) por USB a través de AnyPad | ❌ la consola se los reserva (y ya funcionan de forma nativa) |
+| Mandos de **Sony** (DualShock 4, DualSense) por USB a través de AnyPad | ❌ AnyPad no los usa, **ni hace falta**: conéctalos y funcionan como siempre, también con AnyPad en marcha (el DualSense, que la PS4 no admite por USB, solo por red o Bluetooth) |
 | **DualShock 3** (PS3) por USB | ⚠️ implementado, sin probar todavía en PS4 |
 | Mandos de **Sony** por el mando por red | ✅ probado (DualSense) |
 | **DualSense** por el **Bluetooth de la propia consola** (opción del menú; fw 9.00, 11.00, 12.50 y 13.52) | ✅ probado en 13.52 (sticks, botones, panel táctil, barra de luz); el resto, tablas de OneFamily sin probar. No lo uses a la vez que OneFamily |
@@ -77,7 +77,7 @@ En `http://<IP de tu consola>:8095/`: los mandos conectados con su nombre y sus 
 | La página dice «Esperando mandos» | Pulsa un botón del mando: los navegadores no muestran un mando hasta su primera pulsación. |
 | «AnyPad PS4: ya está en marcha» | Ya hay uno cargado. Usa ese, o apágalo desde su menú antes de cargarlo de nuevo. |
 | Un mando no llega a la consola | AnyPad maneja hasta 4 a la vez (USB y red juntos), y la consola cuenta también sus propios mandos. Desconecta alguno. |
-| Un mando de Sony por USB no hace nada | La consola se reserva los mandos de Sony por USB. Conéctalo al móvil y usa el mando por red. |
+| Un mando de Sony por USB no hace nada | AnyPad no usa los mandos de Sony por USB. Un DualShock 4 lo lleva la propia consola: pulsa PS. Un DualSense no lo admite la PS4 por USB: conéctalo al móvil y usa el mando por red, o el Bluetooth de la consola. |
 | La consola pregunta quién usa el mando y no puedo elegir | Elige con el mando por el que pregunta. Si no tiene botón PS o no responde, usa **Pulsar PS** en el menú. |
 
 ### Ficheros en la consola
@@ -140,7 +140,7 @@ Tested on a PS4 with firmware 13.52. Console Bluetooth also works on 9.00, 11.00
 | **GameSir Kaleid Flux** by USB | ✅ tested |
 | **GameSir G8 Plus** by USB, in its Xbox 360 or Switch mode | ✅ tested |
 | **Network controller** from a phone or PC browser | ✅ tested with a real phone (GameSir and DualSense) |
-| **Sony** controllers (DualShock 4, DualSense) by USB through AnyPad | ❌ the console keeps them for itself (and they already work natively) |
+| **Sony** controllers (DualShock 4, DualSense) by USB through AnyPad | ❌ AnyPad does not use them, **and need not**: plug them in and they work as always, also while AnyPad runs (the DualSense, which the PS4 does not take by USB, only over the network or Bluetooth) |
 | **DualShock 3** (PS3) by USB | ⚠️ implemented, not tested on a PS4 yet |
 | **Sony** controllers through the network controller | ✅ tested (DualSense) |
 | **DualSense** over the **console's own Bluetooth** (menu option; fw 9.00, 11.00, 12.50 and 13.52) | ✅ tested on 13.52 (sticks, buttons, touchpad, light bar); the rest are OneFamily's tables, not tried here. Do not use it together with OneFamily |
@@ -180,7 +180,7 @@ At `http://<your console's IP>:8095/`: the connected controllers with their name
 | The page says «Esperando mandos…» (waiting for controllers) | Press a button on the controller: browsers do not show a controller until it is first pressed. |
 | "AnyPad PS4: already running" | One is already loaded. Use it, or stop it from its menu before loading it again. |
 | A controller does not reach the console | AnyPad handles up to 4 at once (USB and network together), and the console also counts its own controllers. Disconnect one. |
-| A Sony controller by USB does nothing | The console keeps Sony's controllers on USB for itself. Connect it to the phone and use the network controller. |
+| A Sony controller by USB does nothing | AnyPad does not use Sony's controllers by USB. A DualShock 4 is handled by the console itself: press PS. A DualSense is not taken by the PS4 on USB: connect it to the phone and use the network controller, or use the console's Bluetooth. |
 | The console asks who is using the controller and I cannot choose | Choose with the controller it is asking about. If it has no PS button or does not answer, use **Press PS** in the menu. |
 
 ### Files on the console
