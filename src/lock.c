@@ -24,6 +24,10 @@
 
 static int g_fd = -1;
 static char g_path[256];
+static dev_t g_dev;
+static ino_t g_ino;
+static long g_boot;
+static int g_suspended;
 
 /* A copy touches the lock once a second while it runs. A lock updated a moment
  * ago belongs to a copy that is still starting up, even when its process id
@@ -94,7 +98,7 @@ static int lock_is_live(const char *path, long boot)
     if (fields < 1 || pid <= 0 || pid == (long)getpid()) return 0;
 
     if (fields == 2) {
-        if (boot && lock_boot != boot) return 0;        /* from another boot */
+        if (boot && labs(lock_boot - boot) > 5) return 0; /* from another boot */
     } else if (boot && stat(path, &st) == 0 && (long)st.st_mtime < boot) {
         return 0;                       /* an older lock (id only), written before this boot */
     }
@@ -115,13 +119,20 @@ int lock_take(const char *path)
     for (attempt = 0; attempt < 2; attempt++) {
         int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (fd >= 0) {
+            struct stat st;
             int n = snprintf(buf, sizeof buf, "%d %ld\n", (int)getpid(), boot);
             if (write(fd, buf, (size_t)n) != n) {
                 close(fd);
                 unlink(path);
                 return 0;
             }
+            if (fstat(fd, &st) == 0) {
+                g_dev = st.st_dev;
+                g_ino = st.st_ino;
+            }
             g_fd = fd;
+            g_boot = boot;
+            g_suspended = 0;
             return 1;
         }
         if (errno != EEXIST) return 0;
@@ -132,16 +143,130 @@ int lock_take(const char *path)
     return 0;
 }
 
+static int lock_owns_path(void)
+{
+    struct stat fd_st, path_st;
+
+    if (g_fd < 0 || !g_path[0]) return 0;
+    if (fstat(g_fd, &fd_st) != 0 || stat(g_path, &path_st) != 0) return 0;
+    return fd_st.st_dev == path_st.st_dev && fd_st.st_ino == path_st.st_ino;
+}
+
+/* Verifies that an opened lock file is still our own (dev/ino AND stored
+ * pid + boot), guarding against filesystem inode recycling after close(). */
+static int lock_fd_matches_ours(int fd)
+{
+    struct stat fd_st;
+    char buf[64];
+    long pid = 0, lock_boot = 0;
+    ssize_t n;
+
+    if (fstat(fd, &fd_st) != 0) return 0;
+    if (fd_st.st_dev != g_dev || fd_st.st_ino != g_ino) return 0;
+    if (lseek(fd, 0, SEEK_SET) != 0) return 0;
+    n = read(fd, buf, sizeof buf - 1);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return sscanf(buf, "%ld %ld", &pid, &lock_boot) == 2 &&
+           pid == (long)getpid() && lock_boot == g_boot;
+}
+
 void lock_keepalive(void)
 {
-    if (g_fd < 0 || !g_path[0]) return;
+    if (g_suspended || !lock_owns_path()) return;
     (void)utimes(g_path, NULL);         /* both times to now: "still here" */
+}
+
+void lock_suspend(void)
+{
+    struct stat fd_st;
+
+    if (g_fd < 0) return;
+    if (fstat(g_fd, &fd_st) == 0) {
+        g_dev = fd_st.st_dev;
+        g_ino = fd_st.st_ino;
+        g_suspended = 1;
+    }
+    close(g_fd);
+    g_fd = -1;
+}
+
+static int lock_rewrite_fd(int fd, long boot)
+{
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "%d %ld\n", (int)getpid(), boot);
+
+    if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 &&
+        write(fd, buf, (size_t)n) == n) {
+        (void)fsync(fd);
+        (void)utimes(g_path, NULL);
+        g_boot = boot;
+        return 1;
+    }
+    return 0;
+}
+
+int lock_refresh(void)
+{
+    long boot = lock_boot_time();
+
+    if (!g_path[0]) return 0;
+    if (g_fd < 0 && g_suspended) {
+        int fd;
+        g_suspended = 0;
+        fd = open(g_path, O_RDWR);
+        if (fd >= 0) {
+            if (lock_fd_matches_ours(fd) && lock_rewrite_fd(fd, boot)) {
+                g_fd = fd;
+                return 1;
+            }
+            close(fd);
+        }
+        /* File vanished or was replaced by another instance while we slept. */
+        {
+            char saved[sizeof g_path];
+            snprintf(saved, sizeof saved, "%s", g_path);
+            return lock_take(saved);
+        }
+    }
+    if (lock_owns_path()) {
+        /* Rewrite pid + updated boot time in place: CLOCK_MONOTONIC vs
+         * CLOCK_REALTIME shifts across Rest Mode suspend, so keeping the
+         * old boot value would let a newly started copy treat us as stale. */
+        if (lock_rewrite_fd(g_fd, boot)) return 1;
+    }
+    /* Path disappeared, was replaced by another instance while we slept, or
+     * could not be updated in place. Drop our orphaned fd without unlinking
+     * g_path (it may belong to a live successor) and try to take it cleanly. */
+    if (g_fd >= 0) {
+        close(g_fd);
+        g_fd = -1;
+    }
+    {
+        char saved[sizeof g_path];
+        snprintf(saved, sizeof saved, "%s", g_path);
+        return lock_take(saved);
+    }
 }
 
 void lock_release(void)
 {
-    if (g_fd < 0) return;
-    close(g_fd);
-    unlink(g_path);
-    g_fd = -1;
+    if (g_fd >= 0) {
+        int own = lock_owns_path();
+        close(g_fd);
+        if (own) unlink(g_path);
+        g_fd = -1;
+        g_suspended = 0;
+        return;
+    }
+    if (g_suspended && g_path[0]) {
+        int fd = open(g_path, O_RDONLY);
+        int own = 0;
+        if (fd >= 0) {
+            own = lock_fd_matches_ours(fd);
+            close(fd);
+        }
+        if (own) unlink(g_path);
+        g_suspended = 0;
+    }
 }

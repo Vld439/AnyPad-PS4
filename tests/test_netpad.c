@@ -279,6 +279,61 @@ int main(int argc, char **argv)
         netpad_stop();
     }
 
+    printf("dead listener socket: no busy-spin, netpad_alive detects it, recreated cleanly\n");
+    {
+        CHECK(netpad_start(g_port) == 1);
+        CHECK(netpad_alive() == 1);
+        /* Simulate Rest Mode tearing down the listening socket underneath accept(). */
+        shutdown(g_listen_fd, SHUT_RDWR);
+        close(g_listen_fd);
+        settle();
+        CHECK(g_listener_dead == 1);
+        CHECK(netpad_alive() == 0);
+        g_listen_fd = -1;       /* already closed by simulation above */
+        netpad_stop();
+        CHECK(netpad_start(g_port) == 1);
+        CHECK(netpad_alive() == 1);
+        a = ws_open("/ws?n=AfterRest");
+        settle();
+        CHECK(a >= 0 && g_taken[0] && strcmp(g_labels[0], "network:AfterRest") == 0);
+        netpad_stop();
+        if (a >= 0) close(a);
+    }
+
+    printf("per-slot disconnect: detaches only requested slot, no double vpad_remove\n");
+    {
+        int rem0, rem1;
+        char x;
+
+        CHECK(netpad_start(g_port) == 1);
+        a = ws_open("/ws?n=PadA");
+        b = ws_open("/ws?n=PadB");
+        settle();
+        CHECK(netpad_clients() == 2 && g_taken[0] && g_taken[1]);
+        rem0 = g_removed[0];
+        rem1 = g_removed[1];
+        /* Caller owns vpad_remove(0) after netpad_disconnect_slot(0) returns 1. */
+        CHECK(netpad_disconnect_slot(0) == 1);
+        CHECK(netpad_disconnect_slot(0) == 0);          /* idempotent: slot already detached */
+        CHECK(netpad_disconnect_slot(3) == 0);          /* empty slot */
+        CHECK(netpad_disconnect_slot(-1) == 0 && netpad_disconnect_slot(MAX_PADS) == 0);
+        vpad_remove(0);
+        settle();
+        /* run_pad must NOT call vpad_remove(0) a second time; slot 1 stays alive. */
+        CHECK(g_removed[0] == rem0 + 1);
+        CHECK(g_removed[1] == rem1 && g_taken[1] == 1);
+        CHECK(netpad_clients() == 1);
+        /* One of sockets a/b belonged to slot 0 and should be closed (EOF); the other alive. */
+        {
+            int sa_closed = recv(a, &x, 1, MSG_DONTWAIT) == 0;
+            int sb_closed = recv(b, &x, 1, MSG_DONTWAIT) == 0;
+            CHECK(sa_closed != sb_closed);
+        }
+        netpad_stop();
+        close(a);
+        close(b);
+    }
+
     printf(g_fail ? "test_netpad: %d FAILED\n" : "test_netpad: all passed\n", g_fail);
     return g_fail != 0;
 }

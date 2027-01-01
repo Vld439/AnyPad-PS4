@@ -15,7 +15,7 @@ CFLAGS  := -std=c11 -Wall -Wextra -Werror -O2 -Isrc -Ibuild -Ithird_party/bearss
 LDLIBS  += -lScePad -lSceMbus -lSceUsbd -lSceUserService -lSceSystemService -lpthread
 
 SRCS := src/util.c src/log.c src/crc32.c src/profiles.c src/generic.c src/web.c \
-        src/web_page.c src/lock.c src/netinfo.c src/ps4_power.c src/ps4_ui.c \
+        src/web_page.c src/lock.c src/netinfo.c src/ps4_power.c src/rest_sm.c src/ps4_ui.c \
         src/ps4_apps.c src/ps4_sysinfo.c src/launcher.c src/icon_data.c src/ps4_vpad.c \
         src/usb_pad.c src/netpad.c src/bt_pad.c src/bt_proto.c src/ps4_main.c
 OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
@@ -58,3 +58,5 @@ $(BUILD)/stubs/%.so: tools/sce_stubs/%.c
 	@mkdir -p $(dir $@)
 	$(PS4_PAYLOAD_SDK)/bin/clang -c $(STUB_CFLAGS) -o $(@:.so=.o) $<
 	$(STUB_LD) -m elf_x86_64 -shared -soname $*.sprx -o $@ $(@:.so=.o)
+
+$(BUILD)/usb_pad.o: src/nova_probe.inc

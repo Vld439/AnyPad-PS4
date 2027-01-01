@@ -49,7 +49,7 @@ $(BUILD)/test_netpad: src/log.c src/util.c tests/test_netpad.c src/netpad.c $(BU
 
 # The console source for virtual pads, against stand-ins for the console's libraries.
 $(BUILD)/test_vpad: src/ps4_vpad.c src/log.c src/util.c tests/test_vpad.c | $(BUILD)
-	cc -std=c11 -Wall -Wextra -Werror -O1 -g -Isrc -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -o $@ $^
+	cc -std=c11 -Wall -Wextra -Werror -O1 -g -Isrc -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -o $@ $^ -lpthread
 
 # The instance lock.
 $(BUILD)/test_lock: src/lock.c src/log.c src/util.c tests/test_lock.c | $(BUILD)
@@ -68,13 +68,23 @@ $(BUILD)/test_launcher: src/launcher.c src/icon_data.c tests/test_launcher.c | $
 $(BUILD)/test_bt: $(CORE) tests/test_bt.c | $(BUILD)
 	cc $(HOST_CFLAGS) -o $@ $^
 
-test: $(BUILD)/test_lock $(BUILD)/test_vpad $(BUILD)/test_profiles $(BUILD)/test_web $(BUILD)/test_netpad $(BUILD)/test_launcher $(BUILD)/test_bt
+# The Rest Mode power state machine.
+$(BUILD)/test_rest_sm: src/rest_sm.c tests/test_rest_sm.c | $(BUILD)
+	cc $(HOST_CFLAGS) -o $@ $^
+
+# USB discovery, mode-switch tracking, and post-wake port reset against libSceUsbd stand-ins.
+$(BUILD)/test_usb_pad: $(CORE) src/usb_pad.c tests/test_usb_pad.c src/nova_probe.inc | $(BUILD)
+	cc $(HOST_CFLAGS) -DNOVA_DIR='"."' -o $@ $(filter %.c,$^) -lpthread
+
+test: $(BUILD)/test_lock $(BUILD)/test_vpad $(BUILD)/test_profiles $(BUILD)/test_web $(BUILD)/test_netpad $(BUILD)/test_launcher $(BUILD)/test_rest_sm $(BUILD)/test_usb_pad $(BUILD)/test_bt
 	./$(BUILD)/test_lock
 	./$(BUILD)/test_vpad
 	./$(BUILD)/test_profiles
 	./$(BUILD)/test_web
 	./$(BUILD)/test_netpad
 	./$(BUILD)/test_launcher
+	./$(BUILD)/test_rest_sm
+	./$(BUILD)/test_usb_pad
 	./$(BUILD)/test_bt
 
 # Malformed input through every parser, under the sanitizers.

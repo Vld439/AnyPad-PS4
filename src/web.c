@@ -186,6 +186,24 @@ static void api_state(web_t *w, int fd)
         PUT("]}");
         first = 0;
     }
+    PUT("],\"off\":[");
+    first = 1;
+    for (i = 0; w->cfg.off_get && i < MAX_PADS * 2; i++) {
+        char tr[16] = "";
+        uint16_t vid = 0, pid = 0;
+
+        label[0] = '\0';
+        if (!w->cfg.off_get(i, label, sizeof label, tr, sizeof tr, &vid, &pid)) break;
+        json_text(label, sizeof label, label);
+        json_text(tr, sizeof tr, tr);
+        if (vid || pid)
+            PUT("%s{\"label\":\"%s\",\"transport\":\"%s\",\"vid\":\"%04x\",\"pid\":\"%04x\"}",
+                first ? "" : ",", label, tr, (unsigned)vid, (unsigned)pid);
+        else
+            PUT("%s{\"label\":\"%s\",\"transport\":\"%s\"}",
+                first ? "" : ",", label, tr);
+        first = 0;
+    }
     PUT("]}");
 #undef PUT
     respond(fd, 200, "application/json", out, n);
@@ -246,6 +264,18 @@ static int query_int(const char *path, const char *name, int def)
     }
 }
 
+static int parse_slot_param(const char *s)
+{
+    char *end = NULL;
+    long v;
+
+    if (!s || !*s || (*s < '0' || *s > '9')) return -1;
+    v = strtol(s, &end, 10);
+    if (!end || (*end != '\0' && *end != '&')) return -1;
+    if (v < 1 || v > MAX_PADS) return -1;
+    return (int)v;
+}
+
 static void handle(web_t *w, int fd, char *req)
 {
     char method[8], path[256], hostname[64], custom[8];
@@ -299,10 +329,24 @@ static void handle(web_t *w, int fd, char *req)
         strcat(out, "]}");
         respond_text(fd, 200, out);
     } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/ps?slot=", 13) == 0) {
-        int n = atoi(path + 13);
-        if (n < 1 || n > MAX_PADS) respond_text(fd, 400, "{\"error\":\"slot\"}");
+        int n = parse_slot_param(path + 13);
+        if (n < 1) respond_text(fd, 400, "{\"error\":\"slot\"}");
         else if (!w->cfg.press_ps || !w->cfg.press_ps(n - 1)) respond_text(fd, 404, "{\"error\":\"no pad\"}");
         else respond_text(fd, 200, "{\"ok\":true}");
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/disconnect?slot=", 21) == 0) {
+        int n = parse_slot_param(path + 21);
+        if (n < 1) {
+            log_line("web: disconnect rejected: invalid slot");
+            respond_text(fd, 400, "{\"error\":\"slot\"}");
+        } else if (!w->cfg.disconnect || !w->cfg.disconnect(n - 1)) {
+            log_line("web: disconnect slot %d (internal %d) -> no active pad", n, n - 1);
+            respond_text(fd, 404, "{\"error\":\"no pad\"}");
+        } else {
+            char ok[48];
+            snprintf(ok, sizeof ok, "{\"ok\":true,\"slot\":%d}", n);
+            log_line("web: disconnect slot %d (internal %d) -> ok", n, n - 1);
+            respond_text(fd, 200, ok);
+        }
     } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/bt?on=", 11) == 0) {
         int on = atoi(path + 11) ? 1 : 0;
         /* The family is optional: /api/bt?on=1&family=switch picks the pads,
@@ -333,7 +377,8 @@ static void handle(web_t *w, int fd, char *req)
         } else {
             respond_text(fd, 404, "{\"error\":\"no pad\"}");
         }
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/stop") == 0) {        log_line("web: stop requested");
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/stop") == 0) {
+        log_line("web: stop requested");
         *w->cfg.stop = 1;
         respond_text(fd, 200, "{\"ok\":true}");
     } else {
@@ -448,7 +493,11 @@ int web_alive(const web_t *w, int port)
     socklen_t l = sizeof v;
 
     if (!w || w->fd < 0) return 0;
-    if (getsockopt(w->fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &l) == 0 && !v) return 0;   /* answers: not listening */
+    if (getsockopt(w->fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &l) != 0) {
+        if (errno == EBADF || errno == ENOTSOCK || errno == EINVAL) return 0;
+    } else if (!v) {
+        return 0;                       /* answers: not listening */
+    }
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return 1;                       /* cannot ask: do not call it dead */
     memset(&sin, 0, sizeof sin);

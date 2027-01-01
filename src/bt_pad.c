@@ -431,6 +431,9 @@ typedef struct {
     int out_have;               /* out_want has been filled at least once */
     uint8_t raw[BT_REPORT_MAX];
     int raw_len;
+    int turned_off;             /* disconnected by console/menu; awaits PS/Home tap or BT drop */
+    int ps_latch;               /* wait for PS release before accepting wake tap */
+    long ps_down_at;            /* ms when fresh PS press began while turned_off */
     pad_state st;
 } bt_dev;
 
@@ -619,7 +622,7 @@ int bt_pad_test(bt_pad_mgr_t *m, const pad_output *out, long ms)
     m->test_until = now_ms() + ms;
     m->test_on = 1;
     for (i = 0; i < BT_MAX_DEVS; i++)
-        if (m->devs[i].address && m->devs[i].connected) live = 1;
+        if (m->devs[i].address && m->devs[i].connected && !m->devs[i].turned_off) live = 1;
     return live;
 }
 
@@ -643,6 +646,50 @@ void bt_pad_output(bt_pad_mgr_t *m, int slot, const pad_output *out)
     }
 }
 
+int bt_pad_disconnect_slot(bt_pad_mgr_t *m, int slot)
+{
+    int i;
+
+    if (!m || slot < 0 || slot >= MAX_PADS) return 0;
+    for (i = 0; i < BT_MAX_DEVS; i++) {
+        bt_dev *d = &m->devs[i];
+        pad_output zero;
+
+        if (!d->address || !d->live || d->slot != slot) continue;
+        memset(&zero, 0, sizeof zero);
+        zero.player = (uint8_t)(MAX_PADS - slot);
+        if (d->connected) dev_output(m, d, &zero);
+        d->out_have = 0;
+        d->turned_off = 1;
+        d->ps_latch = (d->st.buttons & PAD_PS) != 0;
+        d->ps_down_at = 0;
+        d->live = 0;
+        d->slot = -1;
+        log_line("bt_pad: slot %d disconnected; waiting for PS/Home tap or reconnect", slot);
+        if (m->on_detach) m->on_detach(slot);
+        return 1;
+    }
+    return 0;
+}
+
+int bt_pad_get_off(const bt_pad_mgr_t *m, int idx, char *label, size_t max)
+{
+    int i, found = 0;
+
+    if (!m || idx < 0) return 0;
+    for (i = 0; i < BT_MAX_DEVS; i++) {
+        const bt_dev *d = &m->devs[i];
+        const char *name;
+
+        if (!d->address || !d->connected || !d->turned_off) continue;
+        if (found++ != idx) continue;
+        name = d->name[0] ? d->name : (m->fam ? m->fam->label : "Bluetooth");
+        if (label && max > 0) snprintf(label, max, "%s", name);
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- input ---------------------------------------------------------------- */
 
 static void dev_deliver(bt_pad_mgr_t *m, bt_dev *d, const uint8_t *rep, int len, long now)
@@ -651,6 +698,32 @@ static void dev_deliver(bt_pad_mgr_t *m, bt_dev *d, const uint8_t *rep, int len,
 
     pad_state_reset(&st);
     if (!m->fam->accept(rep, len) || m->fam->parse(rep, len, &st) == PARSE_NONE) return;
+
+    if (d->turned_off) {
+        d->last_input = now;
+        d->away_since = 0;
+        d->connected = 1;
+        d->st = st;
+        if (d->ps_latch) {
+            if (!(st.buttons & PAD_PS)) d->ps_latch = 0;
+            return;
+        }
+        if (st.buttons & PAD_PS) {
+            if (!d->ps_down_at) d->ps_down_at = now;
+            return;
+        }
+        if (!d->ps_down_at) return;
+        {
+            long held = now - d->ps_down_at;
+            d->ps_down_at = 0;
+            if (held >= 1500) {
+                log_line("bt_pad: long PS/Home hold (%ld ms) while disconnected, staying off", held);
+                return;
+            }
+            d->turned_off = 0;
+            log_line("bt_pad: PS/Home pressed (%ld ms) while disconnected; reconnecting", held);
+        }
+    }
 
     if (!d->live) {
         dev_attach(m, d);
@@ -771,7 +844,7 @@ static void dev_keepalive(bt_pad_mgr_t *m, long now)
         pad_output o;
         long every;
 
-        if (!d->address || !d->connected) continue;
+        if (!d->address || !d->connected || d->turned_off) continue;
 
         /* The test's time is up: the neutral report goes out at once, not at
          * the next heartbeat, so the pad does not keep buzzing for 2.5 s. */
@@ -908,6 +981,11 @@ void bt_pad_poll(bt_pad_mgr_t *m, long now)
             /* The link went down or came up: the pad starts over in 0x01. */
             if (events[i] == 0x18 || events[i] == 0x19) {
                 d = dev_find(m, address);
+                if (d && events[i] == 0x19 && d->turned_off) {
+                    log_line("bt_pad: link down while disconnected, entry cleared");
+                    dev_release(m, d);
+                    continue;
+                }
                 if (d) {
                     d->extended = 0;
                     d->out_started = 0;

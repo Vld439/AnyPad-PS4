@@ -14,10 +14,12 @@ int sceKernelCloseEventFlag(intptr_t flag);
 
 static intptr_t g_flag = -1;
 
-int power_state(void)
+int power_state_raw(unsigned *raw_bits)
 {
     uint64_t bits = 0;
+    unsigned low;
 
+    if (raw_bits) *raw_bits = 0xFFFFu;
     if (g_flag < 0 && sceKernelOpenEventFlag(&g_flag, "SceSystemStateMgrInfo") < 0) {
         g_flag = -1;
         return POWER_UNKNOWN;
@@ -27,10 +29,25 @@ int power_state(void)
         g_flag = -1;
         return POWER_UNKNOWN;
     }
-    switch ((unsigned)(bits & 0xFFFF)) {
+    low = (unsigned)(bits & 0xFFFFu);
+    if (raw_bits) *raw_bits = low;
+    switch (low) {
     case STATE_WORKING:     return POWER_WORKING;
     case STATE_SUSPENDING:  return POWER_GOING_TO_REST;
     case STATE_STANDBY:     return POWER_IN_REST;
     default:                return POWER_UNKNOWN;
+    }
+}
+
+int power_state(void)
+{
+    return power_state_raw(NULL);
+}
+
+void power_close(void)
+{
+    if (g_flag >= 0) {
+        sceKernelCloseEventFlag(g_flag);
+        g_flag = -1;
     }
 }

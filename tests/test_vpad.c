@@ -49,7 +49,8 @@ uint64_t kernel_get_ucred_authid(pid_t pid) { (void)pid; return g_authid; }
 int32_t kernel_set_ucred_authid(pid_t pid, uint64_t a) { (void)pid; g_authid = a; return 0; }
 int32_t kernel_get_ucred_caps(pid_t pid, uint8_t c[16]) { (void)pid; memcpy(c, g_caps, 16); return 0; }
 int32_t kernel_set_ucred_caps(pid_t pid, const uint8_t c[16]) { (void)pid; memcpy(g_caps, c, 16); return 0; }
-int sceKernelSendNotificationRequest(int a, void *r, size_t n, int b) { (void)a; (void)r; (void)n; (void)b; return 0; }
+static int g_notify_rc;
+int sceKernelSendNotificationRequest(int a, void *r, size_t n, int b) { (void)a; (void)r; (void)n; (void)b; return g_notify_rc; }
 
 static void reset(int init_result, int priv_after_init)
 {
@@ -108,16 +109,116 @@ int main(void)
     CHECK(vpad_add(0) == 1);                                /* free again */
     vpad_remove(0);
 
-    printf("slots: nobody signed in, no device is asked for, and the slot can be asked again\n");
+    printf("slots: nobody signed in keeps slot reserved in VP_WAIT_USER until removed\n");
     g_login[0] = -1;
     g_adds = 0;
     CHECK(vpad_add(2) == 1);
     vpad_poll(1000);
     CHECK(g_adds == 0);
     CHECK(vpad_live(2) == 0);
-    CHECK(vpad_add(2) == 1);                                /* failed: reusable */
+    CHECK(vpad_add(2) == 0);                                /* still owned while waiting for sign-in */
+    vpad_remove(2);
+    CHECK(vpad_add(2) == 1);                                /* free again after explicit remove */
     vpad_remove(2);
     g_login[0] = 0x10000000;
+
+    printf("slots: top-down reservation separates BT on slot 3 and USB on slot 2\n");
+    CHECK(vpad_add(3) == 1);                                /* BT takes slot 3 */
+    CHECK(vpad_add(3) == 0);                                /* USB cannot steal slot 3 */
+    for (s = MAX_PADS - 1; s >= 0 && !vpad_add(s); s--) {}  /* USB fallback finds slot 2 */
+    CHECK(s == 2);
+    vpad_remove(3);                                         /* BT away timeout only frees slot 3 */
+    CHECK(vpad_add(2) == 0);                                /* USB slot 2 still owned */
+    CHECK(vpad_add(3) == 1);                                /* slot 3 free again */
+    vpad_remove(3);
+    vpad_remove(2);
+
+    printf("rest mode: vpad_shutdown clears slots, restores creds, and allows clean vpad_init again\n");
+    reset(0, 0);
+    CHECK(vpad_init() == 1);
+    CHECK(vpad_add(0) == 1);
+    vpad_shutdown();
+    CHECK(g_authid == 0x4800000000000001ull);               /* credentials restored */
+    CHECK(vpad_add(0) == 0);                                /* disabled until vpad_init */
+    CHECK(vpad_current_user() == -1);
+    reset(0, 0);
+    CHECK(vpad_init() == 1);                                /* clean re-init after wake */
+    CHECK(g_authid == 0x3800000000010003ull);
+    CHECK(vpad_add(0) == 1);
+    vpad_shutdown();
+
+    printf("rest mode: vpad_probe_user detects sign-in and vpad_poll resolves 0xffffffff automatically\n");
+    g_login[0] = -1;
+    CHECK(vpad_probe_user() == -1);
+    CHECK(vpad_current_user() == -1);
+    reset(0, 0);
+    CHECK(vpad_init() == 1);
+    CHECK(vpad_current_user() == -1);
+    CHECK(vpad_add(3) == 1);
+    vpad_poll(1000);                                        /* nobody signed in -> VP_WAIT_USER */
+    CHECK(vpad_current_user() == -1);
+    g_login[0] = 42;                                /* user signs in later */
+    CHECK(vpad_probe_user() == 42);
+    CHECK(vpad_current_user() == 42);
+    /* Also verify vpad_poll resolves g_user without external vpad_probe_user */
+    vpad_shutdown();
+    g_login[0] = -1;
+    reset(0, 0);
+    CHECK(vpad_init() == 1);
+    CHECK(vpad_current_user() == -1);
+    g_login[0] = 42;
+    vpad_poll(500);
+    vpad_poll(2000);                                        /* >= 1000 ms -> resolves user */
+    CHECK(vpad_current_user() == 42);
+    vpad_shutdown();
+    g_login[0] = 0x10000000;
+
+    printf("notify: returns and logs sceKernelSendNotificationRequest status\n");
+    g_notify_rc = 0;
+    CHECK(notify("hello\nworld") == 0);
+    g_notify_rc = -1;
+    CHECK(notify("retry me") == -1);
+    g_notify_rc = 0;
+
+    printf("klog disconnect parser: Turn Off Device and DEVICE_REMOVED formats\n");
+    {
+        uint64_t dev = 0;
+        const char *bad[] = {
+            NULL,
+            "",
+            "sceMbusDisconnectDevice(",
+            "sceMbusDisconnectDevice(0x)",
+            "sceMbusDisconnectDevice(0x0)",
+            "sceMbusDisconnectDevice(0x-7030d)",
+            "sceMbusDisconnectDevice(0x7030dz)",
+            "sceMbusDisconnectDevice(0x7030d",
+            "sceMbusDisconnectDevice(0x1000000000007030d)",
+            "klog[slot 3]: #LOGIN MGR# : DisconnectDevice : sceMbusDisconnectDevice( 0x6030d )",
+            "klog: sceMbusDisconnectDevice( 0x6030d )",
+            "vpad: sceMbusDisconnectDevice( 0x6030d )",
+            "SCE_MBUS_EVENT_DEVICE_REMOVED [DeviceId:0x0]",
+            "SCE_MBUS_EVENT_DEVICE_ADDED [DeviceId:0x1d0304][type:1][subType:2]",
+        };
+        size_t i;
+
+        CHECK(vpad_klog_parse_disconnect("#LOGIN MGR# : \\mbus_if.cpp(225) : DisconnectDevice : sceMbusDisconnectDevice( 0x6030d )", &dev) == 1);
+        CHECK(dev == 0x6030dull);
+        CHECK(vpad_klog_parse_disconnect("sceMbusDisconnectDevice(0x00000000001D0304)", &dev) == 1);
+        CHECK(dev == 0x1d0304ull);
+        CHECK(vpad_klog_parse_disconnect("sceHidControlDisconnectDevice( 0x7030d )", &dev) == 1);
+        CHECK(dev == 0x7030dull);
+        CHECK(vpad_klog_parse_disconnect("scePadDisconnectDevice(0x7030d)", &dev) == 1);
+        CHECK(dev == 0x7030dull);
+        CHECK(vpad_klog_parse_disconnect("#LOGIN MGR# Receive Event : SCE_MBUS_EVENT_DEVICE_REMOVED [DeviceId:0x1d0304][type:1]", &dev) == 2);
+        CHECK(dev == 0x1d0304ull);
+        /* Different device id (no prefix collision with 0x7030d) */
+        CHECK(vpad_klog_parse_disconnect("sceMbusDisconnectDevice(0x7030d0)", &dev) == 1 && dev == 0x7030d0ull);
+        for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            dev = 0xdeadbeefull;
+            CHECK(vpad_klog_parse_disconnect(bad[i], &dev) == 0 && dev == 0);
+        }
+        CHECK(vpad_sys_off(-1) == 0 && vpad_sys_off(0) == 0 && vpad_sys_off(MAX_PADS) == 0);
+    }
 
     printf(g_fail ? "%d check(s) failed\n" : "all vpad checks passed\n", g_fail);
     return g_fail != 0;

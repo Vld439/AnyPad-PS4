@@ -533,8 +533,21 @@ static void run_pad(conn_t *c, int i, const char *name)
         }
         vpad_update(slot, &st);
     }
-    log_line("netpad: client on slot %d left", slot);
-    vpad_remove(slot);
+    {
+        int still_ours = 0;
+        pthread_mutex_lock(&g_mtx);
+        if (g_cli[i].slot == slot) {
+            g_cli[i].slot = -1;
+            still_ours = 1;
+        }
+        pthread_mutex_unlock(&g_mtx);
+        if (still_ours) {
+            log_line("netpad: client on slot %d left", slot);
+            vpad_remove(slot);
+        } else {
+            log_line("netpad: client on slot %d disconnected", slot);
+        }
+    }
 }
 
 static void *client_main(void *arg)
@@ -611,8 +624,32 @@ static int peer_is_local(const struct sockaddr_in *sin)
            (a >> 16) == 0xC0A8 || (a >> 16) == 0xA9FE;
 }
 
+static int g_listener_started;
+static volatile int g_listener_dead;
+
+/* Orbis returns 163 (SCE_NET_ENETDOWN / suspend abort) when Rest Mode tears
+ * down sockets; POSIX/FreeBSD report EBADF/ENOTSOCK/EINVAL on a dead FD. */
+#define ORBIS_ENETDOWN_SUSPEND 163
+
+static int accept_err_is_fatal(int err)
+{
+    return err == EBADF || err == ENOTSOCK || err == EINVAL ||
+           err == ORBIS_ENETDOWN_SUSPEND;
+}
+
+static void backoff_sleep_ms(int ms)
+{
+    while (ms > 0 && g_run) {
+        int step = ms > 50 ? 50 : ms;
+        usleep((useconds_t)step * 1000u);
+        ms -= step;
+    }
+}
+
 static void *listener_main(void *arg)
 {
+    int backoff_ms = 0, err_logged = 0;
+
     (void)arg;
     while (g_run) {
         struct sockaddr_in peer;
@@ -621,9 +658,24 @@ static void *listener_main(void *arg)
         int i, placed = -1;
 
         if (nfd < 0) {
-            if (g_run) continue;
-            break;
+            int err = errno;
+            if (!g_run) break;
+            if (accept_err_is_fatal(err)) {
+                log_line("netpad: listener accept failed (errno %d); waiting for restart", err);
+                g_listener_dead = 1;
+                break;
+            }
+            if (!err_logged) {
+                log_line("netpad: accept transient error (errno %d); backing off", err);
+                err_logged = 1;
+            }
+            backoff_ms = backoff_ms ? backoff_ms * 2 : 50;
+            if (backoff_ms > 1000) backoff_ms = 1000;
+            backoff_sleep_ms(backoff_ms);
+            continue;
         }
+        backoff_ms = 0;
+        err_logged = 0;
         if (plen < (socklen_t)sizeof peer || !peer_is_local(&peer)) {
             close(nfd);                 /* not from the local network */
             continue;
@@ -670,6 +722,7 @@ int netpad_start(int port)
 
     g_listen_fd = fd;
     g_port = port;
+    g_listener_dead = 0;
     g_run = 1;
     if (pthread_create(&g_listener, NULL, listener_main, NULL) != 0) {
         START_FAILED("netpad: no listener thread");
@@ -678,6 +731,7 @@ int netpad_start(int port)
         g_run = 0;
         return 0;
     }
+    g_listener_started = 1;
     log_line(g_start_failed ? "netpad: port %d free again, controllers over the network"
                             : "netpad: controllers over the network on port %d", port);
     g_start_failed = 0;
@@ -688,11 +742,15 @@ void netpad_stop(void)
 {
     int i;
 
-    if (!g_run && g_listen_fd < 0) return;
+    if (!g_run && g_listen_fd < 0 && !g_listener_started) return;
     g_run = 0;
     if (g_listen_fd >= 0) { shutdown(g_listen_fd, SHUT_RDWR); close(g_listen_fd); g_listen_fd = -1; }
     for (i = 0; i < MAX_CLIENTS; i++) close_fd(i);
-    pthread_join(g_listener, NULL);
+    if (g_listener_started) {
+        pthread_join(g_listener, NULL);
+        g_listener_started = 0;
+    }
+    g_listener_dead = 0;
     /* The client threads are detached: wait until each has let go of its
      * entry (and removed its pad), or one still unwinding could close the
      * socket of a client of the next start that took the same entry. */
@@ -709,8 +767,12 @@ int netpad_alive(void)
     int v = 0, fd, ok;
     socklen_t l = sizeof v;
 
-    if (!g_run || g_listen_fd < 0) return 0;
-    if (getsockopt(g_listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &l) == 0 && !v) return 0;
+    if (!g_run || g_listen_fd < 0 || g_listener_dead) return 0;
+    if (getsockopt(g_listen_fd, SOL_SOCKET, SO_ACCEPTCONN, &v, &l) != 0) {
+        if (errno == EBADF || errno == ENOTSOCK || errno == EINVAL) return 0;
+    } else if (!v) {
+        return 0;
+    }
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return 1;                       /* cannot ask: do not call it dead */
     memset(&sin, 0, sizeof sin);
@@ -741,4 +803,24 @@ int netpad_clients(void)
         if (g_cli[i].active && g_cli[i].slot >= 0) n++;
     pthread_mutex_unlock(&g_mtx);
     return n;
+}
+
+int netpad_disconnect_slot(int slot)
+{
+    int i, fd = -1, matched = 0;
+
+    if (slot < 0 || slot >= MAX_PADS) return 0;
+    pthread_mutex_lock(&g_mtx);
+    for (i = 0; i < MAX_CLIENTS; i++) {
+        if (g_cli[i].active && g_cli[i].slot == slot) {
+            g_cli[i].slot = -1;
+            fd = g_cli[i].fd;
+            matched = 1;
+            break;
+        }
+    }
+    if (matched && fd >= 0) shutdown(fd, SHUT_RDWR);
+    pthread_mutex_unlock(&g_mtx);
+    if (matched) log_line("netpad: disconnecting client on slot %d", slot);
+    return matched;
 }

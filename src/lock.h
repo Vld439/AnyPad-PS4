@@ -13,6 +13,14 @@
 int  lock_take(const char *path);
 /* Says "still here" while running; call it once a second. */
 void lock_keepalive(void);
+/* Closes the lock file descriptor without removing the lock file, so zero
+ * open descriptors or metadata writes touch /data during Rest Mode suspend.
+ * Call lock_refresh() after waking to re-verify ownership and reopen it. */
+void lock_suspend(void);
+/* Verifies lock ownership after waking from Rest Mode and refreshes its
+ * boot timestamp and mtime. Returns 1 if this process still owns the lock
+ * (or cleanly re-acquired it), 0 if another live copy now holds it. */
+int  lock_refresh(void);
 void lock_release(void);
 
 /* The boot time of this machine, in seconds since 1970; 0 if unknown. */
