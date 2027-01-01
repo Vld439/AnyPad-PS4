@@ -40,6 +40,11 @@ static int g_clients = 1;
 static int fake_net_clients(void) { return g_clients; }
 
 static int g_bt;
+static int fake_bt_test(int strong, int weak, int r, int g, int b, long ms)
+{
+    return g_bt && strong == 120 && weak == 40 && r == 1 && g == 2 && b == 3 && ms == 750;
+}
+
 static int fake_bt_get(void) { return g_bt; }
 static int fake_bt_set(int on) { g_bt = on ? 1 : 0; return 1; }
 static const char *g_fam = "sony";
@@ -57,6 +62,37 @@ static int fake_press_ps(int slot)
     g_ps_calls++;
     g_ps_slot = slot;
     return slot == 0 || slot == 3;
+}
+
+static int g_disc_calls, g_disc_slot = -1;
+static int fake_disconnect(int slot)
+{
+    g_disc_calls++;
+    g_disc_slot = slot;
+    return slot == 0 || slot == 3;
+}
+
+static int g_off_on;
+static int fake_off_get(int idx, char *label, size_t lmax,
+                        char *transport, size_t tmax,
+                        uint16_t *vid, uint16_t *pid)
+{
+    if (!g_off_on) return 0;
+    if (idx == 0) {
+        snprintf(label, lmax, "Xbox \"360\"");
+        snprintf(transport, tmax, "usb");
+        *vid = 0x3537;
+        *pid = 0x1098;
+        return 1;
+    }
+    if (idx == 1) {
+        snprintf(label, lmax, "DualSense (Bluetooth)");
+        snprintf(transport, tmax, "bt");
+        *vid = 0;
+        *pid = 0;
+        return 1;
+    }
+    return 0;
 }
 
 /* Sends a raw request and serves it; returns the response (status line on). */
@@ -110,8 +146,11 @@ int main(void)
     wc.net_url = "http://192.168.1.50:8096/";
     wc.net_clients = fake_net_clients;
     wc.pad_get = fake_pad_get;
+    wc.off_get = fake_off_get;
     wc.press_ps = fake_press_ps;
+    wc.disconnect = fake_disconnect;
     wc.bt_get = fake_bt_get;
+    wc.bt_test = fake_bt_test;
     wc.bt_set = fake_bt_set;
     wc.bt_family_get = fake_bt_family_get;
     wc.bt_family_set = fake_bt_family_set;
@@ -126,9 +165,11 @@ int main(void)
     CHECK(call("GET", "/", out, sizeof out) > 0);
     CHECK(strstr(out, "HTTP/1.1 200") == out);
     CHECK(strstr(out, "AnyPad PS4") != NULL);
+    CHECK(strstr(out, "/api/disconnect?slot=") != NULL);
+    CHECK(strstr(out, "offwrap") != NULL && strstr(out, "renderOff") != NULL);
     CHECK(strstr(out, "/api/pair") == NULL);         /* no pairing left on the page */
 
-    printf("state: version, network controller, live pads only\n");
+    printf("state: version, network controller, live pads and standby off pads\n");
     call("GET", "/api/state", out, sizeof out);
     CHECK(strstr(out, "\"version\":\"9.9.9-test\"") != NULL);
     CHECK(strstr(out, "\"bt\":0") != NULL);
@@ -136,15 +177,23 @@ int main(void)
     CHECK(strstr(out, "{\"slot\":1,\"label\":\"network\"") != NULL);
     CHECK(strstr(out, "{\"slot\":4,\"label\":\"Switch Pro\",\"lx\":255,") != NULL);
     CHECK(strstr(out, "\"buttons\":[\"cross\"]") != NULL);
+    CHECK(strstr(out, "\"off\":[]") != NULL);
     CHECK(strstr(out, "\"slot\":2") == NULL && strstr(out, "\"slot\":3") == NULL);
     CHECK(strstr(out, "bluetooth") == NULL && strstr(out, "paired") == NULL);
+    g_off_on = 1;
+    call("GET", "/api/state", out, sizeof out);
+    CHECK(strstr(out, "\"off\":[{\"label\":\"Xbox 360\",\"transport\":\"usb\",\"vid\":\"3537\",\"pid\":\"1098\"},{\"label\":\"DualSense (Bluetooth)\",\"transport\":\"bt\"}]") != NULL);
+    g_off_on = 0;
     g_clients = 0;
     call("GET", "/api/state", out, sizeof out);
     CHECK(strstr(out, "\"clients\":0") != NULL);
+    CHECK(strstr(out, "\"off\":[]") != NULL);
 
     printf("what is refused\n");
     request("POST /api/ps?slot=1 HTTP/1.1\r\nHost: 192.168.1.50:8095\r\n\r\n", out, sizeof out);
     CHECK(strstr(out, "403") != NULL && g_ps_calls == 0);           /* no X-AnyPad: another site */
+    request("POST /api/disconnect?slot=4 HTTP/1.1\r\nHost: localhost:8095\r\n\r\n", out, sizeof out);
+    CHECK(strstr(out, "403") != NULL && g_disc_calls == 0);         /* no X-AnyPad */
     request("GET /api/state HTTP/1.1\r\nHost: evil.example:8095\r\nX-AnyPad: 1\r\n\r\n", out, sizeof out);
     CHECK(strstr(out, "400") != NULL);                               /* a name, not an address */
     call("POST", "/api/pair", out, sizeof out);
@@ -158,12 +207,41 @@ int main(void)
     call("POST", "/api/ps?slot=2", out, sizeof out);
     CHECK(strstr(out, "404") != NULL && g_ps_slot == 1);            /* no pad there */
 
+    printf("disconnect on a pad (1-based on the wire, 0-based inside, logged)\n");
+    {
+        unsigned long seq = log_seq();
+        char lines[2048];
+
+        call("POST", "/api/disconnect?slot=0", out, sizeof out);
+        CHECK(strstr(out, "400") != NULL && g_disc_calls == 0);
+        call("POST", "/api/disconnect?slot=5", out, sizeof out);
+        CHECK(strstr(out, "400") != NULL && g_disc_calls == 0);
+        call("POST", "/api/disconnect?slot=abc", out, sizeof out);
+        CHECK(strstr(out, "400") != NULL && g_disc_calls == 0);
+        call("POST", "/api/disconnect?slot=1x", out, sizeof out);
+        CHECK(strstr(out, "400") != NULL && g_disc_calls == 0);
+
+        call("POST", "/api/disconnect?slot=4", out, sizeof out);
+        CHECK(strstr(out, "200") != NULL && strstr(out, "\"slot\":4") != NULL);
+        CHECK(g_disc_calls == 1 && g_disc_slot == 3);
+
+        call("POST", "/api/disconnect?slot=2", out, sizeof out);
+        CHECK(strstr(out, "404") != NULL && g_disc_calls == 2 && g_disc_slot == 1);
+
+        log_since(seq, lines, sizeof lines);
+        CHECK(strstr(lines, "web: disconnect slot 4 (internal 3) -> ok") != NULL);
+        CHECK(strstr(lines, "web: disconnect slot 2 (internal 1) -> no active pad") != NULL);
+        CHECK(strstr(lines, "web: disconnect rejected: invalid slot") != NULL);
+    }
+
     printf("console Bluetooth: the option in the state and its switch\n");
     CHECK(g_bt == 0);
     call("POST", "/api/bt?on=1", out, sizeof out);
     CHECK(strstr(out, "200") != NULL && g_bt == 1);
     call("GET", "/api/state", out, sizeof out);
     CHECK(strstr(out, "\"bt\":1") != NULL);
+    call("POST", "/api/bt/test?strong=120&weak=40&r=1&g=2&b=3&ms=750", out, sizeof out);
+    CHECK(strstr(out, "200") != NULL && strstr(out, "\"pads\":1") != NULL);
     call("POST", "/api/bt?on=0", out, sizeof out);
     CHECK(strstr(out, "200") != NULL && g_bt == 0);
     call("POST", "/api/bt?on=1&family=switch", out, sizeof out);

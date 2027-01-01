@@ -31,4 +31,9 @@ int  netpad_alive(void);
 /* How many clients are driving a pad right now (for the menu/status). */
 int  netpad_clients(void);
 
+/* Disconnects the network controller client driving `slot` (0-based),
+ * detaching slot ownership so the caller can remove the virtual pad
+ * synchronously without racing the client thread. Returns 1 if matched. */
+int  netpad_disconnect_slot(int slot);
+
 #endif

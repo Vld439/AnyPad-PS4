@@ -9,6 +9,13 @@ AnyPad PS4 is a port of [AnyPad PS5](https://codeberg.org/elmonomalva0/Any-Pad-p
 by elmonomalvad0. The history of AnyPad PS5 (0.1 to 0.9.5-beta) is in that
 project and in this repository's git history.
 
+## 0.3.3-beta (unreleased / en desarrollo)
+
+- Resume after Rest Mode and wait for sign-in. Handle GameSir receiver mode changes and duplicate D-pad input.
+- Disconnect from the console or web menu. Show standby pads and request one-minute idle sleep on compatible Nova receivers. See [probe and recovery instructions](NOVA-PROBES.md).
+- Reanuda tras el reposo y espera al inicio de sesión. Gestiona los cambios de modo del receptor GameSir y evita pulsaciones dobles de la cruceta.
+- Desconecta desde la consola o el menú web. Muestra mandos en espera y solicita el apagado tras un minuto de inactividad en receptores Nova compatibles.
+
 ## 0.3.2-beta (16 November 2026 / 16 de noviembre de 2026)
 
 - **The allowlist patch puts one id in all six comparisons.** The list cycled the family's ids through the six sites, so half of the checks asked for an Edge and refused the DualSense (the Switch Pro never broke: its family has one id). Now the id the pad connects with is written in the six sites (`bt_patch_id()`), registration stops at the first id that answers, and the next id is offered every fourth retry. Tried on a 13.52: the DualSense attaches again, and rumble and the light bar go through `/api/bt/test` (`POST /api/bt/test?strong=&weak=&r=&g=&b=&ms=`).

@@ -62,13 +62,17 @@ button:disabled { opacity: .45; cursor: default; box-shadow: none; }
 /* ---- pads ---- */
 .pads { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; }
 .pad { border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; background: var(--card2); }
+.pad.off { opacity: .82; border-style: dashed; }
 .pad .top { display: flex; align-items: center; gap: 10px; }
 .pad .ico { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--chip); color: var(--accent); flex: none; }
+.pad.off .ico { background: rgba(255,255,255,.06); color: var(--dim); }
 .pad .ico svg { width: 22px; height: 22px; }
 .pad .name { font-weight: 700; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pad .slot { color: #141414; background: var(--accent); border-radius: 8px; padding: 1px 9px; font-size: 12px; font-weight: 800; }
+.pad .slot.off { color: var(--dim); background: rgba(255,255,255,.08); }
 .pad .meta { color: var(--dim); font-size: 12px; margin: 4px 0 12px; }
-.pad .acts { display: flex; justify-content: flex-end; margin-top: 12px; }
+.pad .acts { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.pad .actmsg { color: var(--bad); font-size: 12px; margin-top: 6px; text-align: end; }
 .viz { display: flex; gap: 14px; align-items: center; justify-content: center; }
 .stick { width: 62px; height: 62px; border-radius: 50%; border: 2px solid rgba(255,255,255,.10); position: relative; background: rgba(255,255,255,.02); }
 .stick i { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
@@ -126,6 +130,10 @@ pre { margin: 12px 0 0; max-height: 360px; overflow: auto; font-size: 12px; colo
     </div>
     <h2 data-t="connected"></h2>
     <div id="pads" class="pads"></div>
+    <div id="offwrap" hidden>
+      <h2 data-t="disconnected" style="margin-top:18px"></h2>
+      <div id="offpads" class="pads"></div>
+    </div>
     <div class="hint" style="margin-top:14px" data-t="usbhint" data-html="1"></div>
   </section>
 
@@ -162,6 +170,10 @@ const TEXT = {
     netintro: "Abre esta dirección en el navegador del móvil o del PC, en la misma red. El navegador lee el mando conectado a ese dispositivo (también por <b>Bluetooth</b>) y lo envía a la consola. Toca la pantalla una vez para que no se apague.",
     netclients: (n) => n === 0 ? "Ningún dispositivo conectado." : n === 1 ? "1 dispositivo conectado." : n + " dispositivos conectados.",
     connected: "Mandos conectados",
+    disconnected: "Desconectados (mando aún encendido)",
+    standby: "EN ESPERA",
+    offhintusb: "Desconectado de la PS4. Mantén Home 5 s para apagar el mando, o pulsa Home para reconectar.",
+    offhintbt: "Desconectado de la PS4. Mantén PS/Home para apagar el mando, o pulsa PS/Home para reconectar.",
     nopads: "Ninguno. Conecta un mando por USB o abre la página del mando por red.",
     bttitle: "Bluetooth de la consola",
     btuse: "Usar el Bluetooth de la consola",
@@ -173,6 +185,10 @@ const TEXT = {
     usbhint: "Por USB: mandos Xbox 360, Xbox One y HID (GameSir, Switch Pro…). Los mandos de Sony los maneja la propia consola. Cuando la consola pregunte quién usa el mando, elige tu usuario.",
     pressps: "Pulsar PS",
     presspshint: "Para mandos sin botón PS: es como mantener pulsado PS",
+    disconnect: "Desconectar",
+    novaHint: "Al desconectar, el mando normalmente se apaga tras unos 60 segundos de inactividad. Toca Home para reconectar o mantenlo pulsado 5 segundos para apagarlo ya.",
+    disconnecthint: "Quita este mando virtual de la consola (mantén Home 5 s para apagarlo, o pulsa Home para reconectar)",
+    disconnectfail: "No se pudo desconectar",
     pl: "J",
     running: "en marcha",
     offline: "sin conexión",
@@ -195,6 +211,10 @@ const TEXT = {
     netintro: "Open this address in the browser of a phone or PC on the same network. The browser reads the controller connected to that device (by <b>Bluetooth</b> too) and sends it to the console. Tap the screen once so it does not go to sleep.",
     netclients: (n) => n === 0 ? "No device connected." : n === 1 ? "1 device connected." : n + " devices connected.",
     connected: "Connected controllers",
+    disconnected: "Disconnected (controller still on)",
+    standby: "STANDBY",
+    offhintusb: "Disconnected from PS4. Hold Home 5 s to power off the controller, or tap Home to reconnect.",
+    offhintbt: "Disconnected from PS4. Hold PS/Home to power off the controller, or tap PS/Home to reconnect.",
     nopads: "None. Plug a controller in by USB or open the network controller page.",
     bttitle: "Console Bluetooth",
     btuse: "Use the console's Bluetooth",
@@ -206,6 +226,10 @@ const TEXT = {
     usbhint: "By USB: Xbox 360, Xbox One and HID controllers (GameSir, Switch Pro…). Sony's own controllers are handled by the console. When the console asks who is using the controller, choose your user.",
     pressps: "Press PS",
     presspshint: "For controllers without a PS button: like holding PS",
+    disconnect: "Disconnect",
+    novaHint: "Disconnect normally powers off the controller after about 60 seconds of inactivity. Tap Home to reconnect or hold Home for 5 seconds to power off now.",
+    disconnecthint: "Removes this virtual controller from the console (hold Home 5 s to power off, or tap Home to reconnect)",
+    disconnectfail: "Could not disconnect",
     pl: "P",
     running: "running",
     offline: "offline",
@@ -487,10 +511,45 @@ function renderPads(pads) {
     c.appendChild(btns);
     /* For pads with no PS button: the same as holding PS on it. */
     const acts = el("div", "acts"), ps = el("button", "blue", L.pressps);
+    const disc = el("button", "danger", L.disconnect), msg = el("div", "actmsg");
+    msg.hidden = true;
     ps.title = L.presspshint;
     ps.onclick = async () => { try { await api("POST", "/api/ps?slot=" + p.slot); } catch (e) {} };
-    acts.appendChild(ps);
-    c.appendChild(acts);
+    const nova = p.label === "GameSir Nova 2 Lite";
+    disc.title = nova ? L.novaHint : L.disconnecthint;
+    if (nova) c.appendChild(el("div", "meta", L.novaHint));
+    disc.onclick = async () => {
+      disc.disabled = true;
+      msg.hidden = true;
+      try {
+        await api("POST", "/api/disconnect?slot=" + p.slot);
+        refresh();
+      } catch (e) {
+        disc.disabled = false;
+        msg.textContent = L.disconnectfail + " (" + e.message + ")";
+        msg.hidden = false;
+      }
+    };
+    acts.append(ps, disc);
+    c.append(acts, msg);
+    box.appendChild(c);
+  }
+}
+
+function renderOff(off) {
+  const wrap = $("offwrap"), box = $("offpads");
+  box.replaceChildren();
+  if (!off || !off.length) { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  for (const p of off) {
+    const c = el("div", "pad off"), top = el("div", "top"), ico = el("span", "ico");
+    ico.innerHTML = PAD_SVG;
+    const isBt = p.transport === "bt";
+    let meta = isBt ? "Bluetooth" : "USB";
+    if (p.vid && p.pid) meta += " · " + p.vid + ":" + p.pid;
+    top.append(ico, el("span", "name", p.label || "Controller"), el("span", "slot off", L.standby));
+    const nova = !isBt && p.vid === "3537" && p.pid === "1098";
+    c.append(top, el("div", "meta", meta), el("div", "hint", isBt ? L.offhintbt : nova ? L.novaHint : L.offhintusb));
     box.appendChild(c);
   }
 }
@@ -508,6 +567,7 @@ async function refresh() {
     if (s.btfamily) $("btfam").value = s.btfamily;
     $("btstate").textContent = s.bt ? L.bton : L.btoff;
     renderPads(s.pads || []);
+    renderOff(s.off || []);
   } catch (e) {
     $("status").textContent = L.offline;
     $("status").className = "off";

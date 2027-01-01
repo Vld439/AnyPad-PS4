@@ -13,6 +13,7 @@
 #include "pad.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define WEB_PORT 8095
 
@@ -28,8 +29,13 @@ typedef struct {
     int (*net_clients)(void);
     /* A live pad's label and state (slot 0-based). Returns 0 if none. */
     int (*pad_get)(int slot, char *label, size_t max, pad_state *st);
+    /* Disconnected-but-still-powered pads (idx 0, 1, ...). Returns 0 when done. NULL: none. */
+    int (*off_get)(int idx, char *label, size_t lmax, char *transport, size_t tmax,
+                   uint16_t *vid, uint16_t *pid);
     /* Presses PS on pad `slot` (0-based). Returns 1 if done. NULL: not available. */
     int (*press_ps)(int slot);
+    /* Disconnects pad `slot` (0-based). Returns 1 if done, 0 if no pad. NULL: unavailable. */
+    int (*disconnect)(int slot);
     /* The Bluetooth option: 1 while on. NULL: the page hides it. */
     int (*bt_get)(void);
     /* Turns it on (1) or off (0). Returns 1 if done. NULL: not available. */

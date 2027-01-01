@@ -26,6 +26,7 @@
 #include "util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,9 @@
 
 #define MAX_USB_DEVS 4
 #define MAX_SEEN 16
-#define USB_SCAN_INTERVAL_MS 2000
+#define USB_SCAN_INTERVAL_MS 1000
+#define GAMESIR_VID      0x3537
+#define GAMESIR_IDLE_PID 0x2106
 #define WAKE_TRIES 5
 #define WAKE_EVERY_MS 1000
 #define RX_LOG_MAX 25
@@ -46,11 +49,13 @@
 #define QUEUE_LEN 16
 
 enum { KIND_NONE, KIND_X360, KIND_GIP, KIND_HID };
+enum { PROBE_RETRY = -1, PROBE_IGNORE = 0, PROBE_OK = 1 };
 static const char *const k_kind[] = { "?", "Xbox 360", "Xbox One (GIP)", "HID" };
 
 typedef struct {
     int iface, kind;
     uint8_t ep_in, ep_out;
+    uint8_t cls, sub, proto;
 } usb_iface;
 
 typedef struct usbd_dev usbd_dev;
@@ -58,13 +63,25 @@ typedef struct usbd_handle usbd_handle;
 
 typedef struct {
     char path[32];                  /* usb:bus.address */
+    char key[48];                   /* usb:bus.address:vid:pid (catches same-addr mode switches) */
     uint16_t vid, pid;
     int kind, iface, uhid;
+    uint32_t claimed_mask;          /* interfaces actually claimed on d->h */
+    uint32_t guard_mask;            /* interfaces that must stay detached from kernel drivers (e.g. ukbd) */
     const pad_profile *profile;
     union { unsigned char bytes[PROFILE_CTX_MAX]; uint64_t align; } pctx;
     pad_state st;
     int slot, active, announced, got_input;
+    volatile int turned_off;        /* disconnected by console/menu; awaits PS/Home tap or replug */
+    int led_off;                    /* sent X360 LED off on disconnect; restore on reconnect */
+    int ps_latch;                   /* wait for PS release before accepting wake tap */
+    long ps_down_at;                /* ms when fresh PS press began while turned_off */
+    int nova_sleep_active, nova_retries;
+    uint8_t nova_config;            /* original configuration during config0 */
+    long nova_hold_until;           /* quiescent receiver, no reader or claims */
+    long nova_due;                  /* nonblocking sleep experiment recovery */
     long opened_at;
+    long attach_retry_at;           /* rate-limit slot reservation retry when all slots are full */
     uint8_t ep_in, ep_out;
     uint8_t gip_seq;
     int wake_tries;
@@ -84,17 +101,28 @@ typedef struct {
     int qhead, qcount;
 } usb_dev_t;
 
+static int nova_receiver(const usb_dev_t *d)
+{
+    return d->vid == GAMESIR_VID && d->pid == 0x1098 && d->kind == KIND_X360;
+}
+
 struct usb_pad_mgr_s {
     usb_dev_t devs[MAX_USB_DEVS];
-    char seen[MAX_SEEN][32];        /* devices looked at and left alone */
+    char seen[MAX_SEEN][48];        /* devices looked at and left alone (usb:bus.addr:vid:pid) */
     usb_pad_feed_fn on_feed;
     usb_pad_attach_fn on_attach;
     usb_pad_detach_fn on_detach;
+    char nova_watch_path[32];       /* correlate idle even if the reader exits first */
+    long nova_watch_start;
     long last_scan;
+    int wake_reset_state;           /* 0=off, 1=armed, 2=reset next scan, 3=done */
 };
 
+static int out_send_rc(usb_dev_t *d, const uint8_t *p, int len, int *rc_out);
 static int out_send(usb_dev_t *d, const uint8_t *p, int len);
+static void x360_set_led(usb_dev_t *d, uint8_t cmd, const char *why);
 static int hid_report_desc(usb_dev_t *d, int iface, uint8_t *buf, int max);
+static void ensure_detached(usb_dev_t *d, const char *when);
 
 static uint8_t stick16(int16_t v) { return (uint8_t)(((int)v + 32768) >> 8); }
 static uint8_t stick16_inv(int16_t v) { return (uint8_t)((32767 - (int)v) >> 8); }
@@ -130,6 +158,9 @@ static int read_ifaces(const uint8_t *cfg, int len, usb_iface *out, int max)
                 memset(&out[n], 0, sizeof out[n]);
                 out[n].iface = d[2];
                 out[n].kind = kind;
+                out[n].cls = d[5];
+                out[n].sub = d[6];
+                out[n].proto = d[7];
                 cur = n++;
             }
         } else if (d[1] == 0x05 && dl >= 7 && cur >= 0 && (d[3] & 3) == 3) {
@@ -240,7 +271,7 @@ static void hid_wake(usb_dev_t *d, long now)
     }
     if (!d->profile->init_report || d->init_done) return;
     memset(&o, 0, sizeof o);
-    o.player = (uint8_t)(MAX_PADS - d->slot);
+    o.player = (uint8_t)(d->slot >= 0 ? MAX_PADS - d->slot : 1);
     memset(buf, 0, sizeof buf);
     n = d->profile->init_report(d->pctx.bytes, d->init_step, &o, buf, sizeof buf);
     if (n > 0) {
@@ -264,6 +295,7 @@ static void hid_wake(usb_dev_t *d, long now)
  * light; HID profiles get their wake-up sequence. */
 static void wake(usb_dev_t *d, long now)
 {
+    if (d->turned_off) return;
     if (now < d->next_wake) return;
     if (d->kind == KIND_HID && d->profile) {
         hid_wake(d, now);
@@ -277,10 +309,9 @@ static void wake(usb_dev_t *d, long now)
         if (!out_send(d, on, sizeof on)) return;
         log_line("usb_pad: %s: power-on sent (%d)", d->path, d->wake_tries + 1);
     } else if (d->kind == KIND_X360) {
-        uint8_t led[3] = { 0x01, 0x03, 0x00 };
+        int s = d->slot >= 0 ? d->slot : (MAX_PADS - 1);
 
-        led[2] = (uint8_t)(0x06 + d->slot % 4);
-        out_send(d, led, sizeof led);
+        x360_set_led(d, (uint8_t)(0x06 + s % 4), "init");
         d->wake_tries = WAKE_TRIES;
         return;
     } else {
@@ -385,75 +416,136 @@ static void handle(usb_pad_mgr_t *mgr, usb_dev_t *d, const uint8_t *r, int n)
     if (res == PARSE_FULL) d->full = 1;
 
     d->got_input = 1;
-    d->st = st;
-    if (!d->announced && now_ms() - d->opened_at < SETTLE_MS) return;
-    if (!d->announced) {
-        d->announced = 1;
-        log_line("usb_pad: %s speaks, virtual pad on slot %d", d->path, d->slot);
-        if (mgr->on_attach) mgr->on_attach(d->slot, d->profile ? d->profile->name : k_kind[d->kind]);
+    if (d->turned_off) {
+        long now = now_ms();
+
+        d->st = st;
+        if (d->ps_latch) {
+            if (!(st.buttons & PAD_PS)) d->ps_latch = 0;
+            return;
+        }
+        if (st.buttons & PAD_PS) {
+            if (!d->ps_down_at) d->ps_down_at = now;
+            return;
+        }
+        if (!d->ps_down_at) return;
+        {
+            long held = now - d->ps_down_at;
+            d->ps_down_at = 0;
+            if (held >= 1500) {
+                log_line("usb_pad: %s: long PS/Home hold (%ld ms) while disconnected, staying off",
+                         d->path, held);
+                return;
+            }
+            d->turned_off = 0;
+            if (!strcmp(mgr->nova_watch_path, d->path)) mgr->nova_watch_path[0] = 0;
+            log_line("usb_pad: %s: PS/Home pressed (%ld ms) while disconnected; reconnecting",
+                     d->path, held);
+        }
     }
-    if (mgr->on_feed) mgr->on_feed(d->slot, &d->st);
+    d->st = st;
+    if (!d->announced) {
+        long now = now_ms();
+        int pref = MAX_PADS - 1 - (int)(d - mgr->devs);
+        int slot = pref;
+
+        if (now - d->opened_at < SETTLE_MS) return;
+        if (d->attach_retry_at && now < d->attach_retry_at) return;
+        /* Re-verify no kernel driver (e.g. ukbd) attached during SETTLE_MS. */
+        ensure_detached(d, "pre-attach");
+        if (mgr->on_attach)
+            slot = mgr->on_attach(pref, nova_receiver(d) ? "GameSir Nova 2 Lite" :
+                                  d->profile ? d->profile->name : k_kind[d->kind]);
+        if (slot < 0) {
+            d->attach_retry_at = now + 1000;
+            return;
+        }
+        d->slot = slot;
+        d->announced = 1;
+        d->attach_retry_at = 0;
+        if (d->kind == KIND_X360 && d->led_off) {
+            x360_set_led(d, (uint8_t)(0x06 + d->slot % 4), "reconnect");
+            d->led_off = 0;
+        }
+        log_line("usb_pad: %s speaks, virtual pad on slot %d", d->path, d->slot);
+    }
+    if (mgr->on_feed && d->slot >= 0) mgr->on_feed(d->slot, &d->st);
 }
 
 /* ---- the device table ----------------------------------------------------- */
 
-static int seen(usb_pad_mgr_t *mgr, const char *path)
+static int seen(usb_pad_mgr_t *mgr, const char *key)
 {
     int i;
 
     for (i = 0; i < MAX_SEEN; i++)
-        if (strcmp(mgr->seen[i], path) == 0) return 1;
+        if (strcmp(mgr->seen[i], key) == 0) return 1;
     return 0;
 }
 
-static void mark_seen(usb_pad_mgr_t *mgr, const char *path)
+static void mark_seen(usb_pad_mgr_t *mgr, const char *key)
 {
     int i;
 
+    if (seen(mgr, key)) return;
     for (i = 0; i < MAX_SEEN; i++)
         if (!mgr->seen[i][0]) {
-            snprintf(mgr->seen[i], sizeof mgr->seen[i], "%s", path);
+            snprintf(mgr->seen[i], sizeof mgr->seen[i], "%s", key);
             return;
         }
 }
 
-/* A free entry for `path`, or NULL if it is already open or there is no room. */
-static usb_dev_t *new_dev(usb_pad_mgr_t *mgr, const char *path)
+/* A free entry for `key`, or NULL if it (or its physical bus.addr) is already
+ * open or there is no room. */
+static usb_dev_t *new_dev(usb_pad_mgr_t *mgr, const char *path, const char *key)
 {
     usb_dev_t *d = NULL;
     int i;
 
-    if (seen(mgr, path)) return NULL;
+    if (seen(mgr, key)) return NULL;
     for (i = 0; i < MAX_USB_DEVS; i++)
-        if (mgr->devs[i].active && strcmp(mgr->devs[i].path, path) == 0) return NULL;
+        if (mgr->devs[i].active &&
+            (strcmp(mgr->devs[i].key, key) == 0 || strcmp(mgr->devs[i].path, path) == 0))
+            return NULL;
     for (i = 0; i < MAX_USB_DEVS && !d; i++)
         if (!mgr->devs[i].active) d = &mgr->devs[i];
     if (!d) return NULL;
 
     memset(d, 0, sizeof *d);
     snprintf(d->path, sizeof d->path, "%s", path);
+    snprintf(d->key, sizeof d->key, "%s", key);
     d->opened_at = now_ms();
-    d->slot = MAX_PADS - 1 - (int)(d - mgr->devs);
+    d->slot = -1;                   /* assigned by on_attach() once the pad speaks */
     pad_state_reset(&d->st);
     return d;
 }
 
 static void log_taken(const usb_dev_t *d)
 {
-    log_line("usb_pad: %s (%04x:%04x): %s, interface %d, in %#x out %#x, profile %s, slot %d",
+    log_line("usb_pad: %s (%04x:%04x): %s, interface %d, in %#x out %#x, profile %s, slot pending",
              d->path, d->vid, d->pid, k_kind[d->kind], d->iface, d->ep_in, d->ep_out,
-             d->profile ? d->profile->name : "-", d->slot);
+             d->profile ? d->profile->name : "-");
 }
 
 static void dev_close(usb_dev_t *d);
 
 static void drop(usb_pad_mgr_t *mgr, usb_dev_t *d, const char *why)
 {
+    int slot = d->slot;
+    int announced = d->announced;
+
     log_line("usb_pad: %s %s", d->path, why);
+    if (d->nova_hold_until)
+        log_line("nova: %s disappeared during hold, discarding old handle", d->path);
     dev_close(d);
     d->active = 0;
-    if (d->announced && mgr->on_detach) mgr->on_detach(d->slot);
     d->announced = 0;
+    d->turned_off = 0;
+    d->led_off = 0;
+    d->ps_latch = 0;
+    d->ps_down_at = 0;
+    d->slot = -1;
+    if (announced && slot >= 0 && mgr->on_detach) mgr->on_detach(slot);
 }
 
 /* ---- PS4: libSceUsbd ------------------------------------------------------ */
@@ -476,6 +568,7 @@ static struct {
     uint8_t (*addr)(usbd_dev *dev);
     int (*open)(usbd_dev *dev, usbd_handle **h);
     void (*close)(usbd_handle *h);
+    int (*reset)(usbd_handle *h);
     int (*driver_active)(usbd_handle *h, int iface);
     int (*detach)(usbd_handle *h, int iface);
     int (*claim)(usbd_handle *h, int iface);
@@ -495,6 +588,7 @@ uint8_t sceUsbdGetBusNumber(usbd_dev *dev);
 uint8_t sceUsbdGetDeviceAddress(usbd_dev *dev);
 int sceUsbdOpen(usbd_dev *dev, usbd_handle **h);
 void sceUsbdClose(usbd_handle *h);
+int sceUsbdResetDevice(usbd_handle *h) __attribute__((weak));
 int sceUsbdKernelDriverActive(usbd_handle *h, int iface);
 int sceUsbdDetachKernelDriver(usbd_handle *h, int iface);
 int sceUsbdClaimInterface(usbd_handle *h, int iface);
@@ -508,6 +602,7 @@ static int usbd_load(void)
 {
     int r;
 
+    if (U.ok) return 1;
     U.init = sceUsbdInit;
     U.get_list = sceUsbdGetDeviceList;
     U.free_list = sceUsbdFreeDeviceList;
@@ -516,6 +611,7 @@ static int usbd_load(void)
     U.addr = sceUsbdGetDeviceAddress;
     U.open = sceUsbdOpen;
     U.close = sceUsbdClose;
+    U.reset = sceUsbdResetDevice;
     U.driver_active = sceUsbdKernelDriverActive;
     U.detach = sceUsbdDetachKernelDriver;
     U.claim = sceUsbdClaimInterface;
@@ -529,11 +625,12 @@ static int usbd_load(void)
     return 1;
 }
 
-static int out_send(usb_dev_t *d, const uint8_t *p, int len)
+static int out_send_rc(usb_dev_t *d, const uint8_t *p, int len, int *rc_out)
 {
     uint8_t buf[REPORT_MAX];
     int done = 0, r;
 
+    if (rc_out) *rc_out = -1;
     if (len <= 0 || len > (int)sizeof buf) return 0;
     memcpy(buf, p, (size_t)len);
     if (d->profile && d->profile->out_control)          /* HID SET_REPORT, output, its report id */
@@ -542,8 +639,27 @@ static int out_send(usb_dev_t *d, const uint8_t *p, int len)
         return 0;
     else
         r = U.intr(d->h, d->ep_out, buf, len, &done, 200);
+    if (rc_out) *rc_out = r;
     if (r < 0 && d->errors++ < 5) log_line("usb_pad: %s: send %#x", d->path, (unsigned)r);
     return r >= 0;
+}
+
+static int out_send(usb_dev_t *d, const uint8_t *p, int len)
+{
+    return out_send_rc(d, p, len, NULL);
+}
+
+/* Volatile wired Xbox 360 LED command (Linux xpad.c xpad_send_led_command:
+ * 0x00 = all off, 0x06..0x09 = player 1..4 on). Never writes flash. */
+static void x360_set_led(usb_dev_t *d, uint8_t cmd, const char *why)
+{
+    uint8_t led[3] = { 0x01, 0x03, cmd };
+    int rc = 0;
+
+    if (d->kind != KIND_X360 || !d->ep_out || !d->h) return;
+    out_send_rc(d, led, (int)sizeof led, &rc);
+    log_line("usb_pad: %s (%04x:%04x): x360 led %#x (%s) rc=%#x",
+             d->path, d->vid, d->pid, (unsigned)cmd, why, (unsigned)rc);
 }
 
 static int hid_report_desc(usb_dev_t *d, int iface, uint8_t *buf, int max)
@@ -620,6 +736,8 @@ static void *reader(void *arg)
 
 static void dev_close(usb_dev_t *d)
 {
+    int i;
+
     if (d->thread_on) {
         d->quit = 1;
         pthread_join(d->thread, NULL);
@@ -627,56 +745,112 @@ static void dev_close(usb_dev_t *d)
         pthread_mutex_destroy(&d->lock);
     }
     if (d->h) {
-        U.release(d->h, d->iface);
+        for (i = 0; i < 32; i++)
+            if (d->claimed_mask & (1u << i))
+                U.release(d->h, i);
+        d->claimed_mask = 0;
         U.close(d->h);
     }
+    d->guard_mask = 0;
     d->h = NULL;
 }
 
-/* Opens `dev`, finds its controller interface and starts reading it. */
+static void dev_note_claimed(usb_dev_t *d, int iface)
+{
+    if (iface >= 0 && iface < 32)
+        d->claimed_mask |= (1u << iface);
+}
+
+static void dev_note_guarded(usb_dev_t *d, int iface)
+{
+    if (iface >= 0 && iface < 32)
+        d->guard_mask |= (1u << iface);
+}
+
+/* Unconditionally detaches any kernel driver (ukbd/ums/uaudio) and claims
+ * `iface`. On FreeBSD/Orbis ugen, USB_IFACE_DRIVER_DETACH also pins
+ * parent_iface_index to self even when no driver is attached yet, closing the
+ * race where ukbd binds to interface 1 (03/01/01) right after
+ * sceUsbdKernelDriverActive() returned 0 and sceUsbdClaimInterface() only set
+ * a userland bitmask. */
+static int detach_and_claim(usb_dev_t *d, int iface, const char *role)
+{
+    int active, dr, cr;
+
+    active = U.driver_active(d->h, iface);
+    dr = U.detach(d->h, iface);
+    cr = U.claim(d->h, iface);
+    dev_note_guarded(d, iface);
+    if (cr >= 0) dev_note_claimed(d, iface);
+    log_line("usb_pad: %s: %s interface %d: active=%d detach=%#x claim=%#x",
+             d->path, role, iface, active, (unsigned)dr, (unsigned)cr);
+    return cr;
+}
+
+/* Re-checks guarded interfaces on an active pad and evicts any kernel driver
+ * (e.g. ukbd on a GameSir composite dongle) that attached late or survived a
+ * transient detach error. */
+static void ensure_detached(usb_dev_t *d, const char *when)
+{
+    int i;
+
+    if (!d->h || !d->guard_mask) return;
+    for (i = 0; i < 32; i++) {
+        if (!(d->guard_mask & (1u << i))) continue;
+        if (U.driver_active(d->h, i) == 1) {
+            int dr = U.detach(d->h, i);
+            log_line("usb_pad: %s: kernel driver active on guarded interface %d (%s), detached=%#x",
+                     d->path, i, when, (unsigned)dr);
+        }
+    }
+}
+
+#include "nova_probe.inc"
+
+/* Opens `dev`, finds its controller interface and starts reading it.
+ * Returns PROBE_OK (active), PROBE_IGNORE (confirmed non-controller), or
+ * PROBE_RETRY (transient open/descriptor/claim error: try again next scan). */
 static int probe_usbd(usb_dev_t *d, usbd_dev *dev)
 {
     static uint8_t cfg[1024];
-    uint8_t dd[64];
-    usb_iface ifs[8];
+    usb_iface ifs[16];
     int r, len, nifs;
 
-    memset(dd, 0, sizeof dd);
-    if ((r = U.get_desc(dev, dd)) < 0) return 0;
-    d->vid = le16(dd + 8);
-    d->pid = le16(dd + 10);
-    if (dd[4] == 0x09) return 0;                    /* hub */
     /* Sony's pads are the console's (it keeps their data endpoints), except
      * the DualShock 3, which the PS4 does not take. */
     if (d->vid == 0x054C && d->pid != 0x0268) {
         log_line("usb_pad: %s (%04x:%04x): Sony pad, left to the console", d->path, d->vid, d->pid);
-        return 0;
+        return PROBE_IGNORE;
     }
     if ((r = U.open(dev, &d->h)) < 0) {
-        log_line("usb_pad: %s (%04x:%04x): cannot open: %#x", d->path, d->vid, d->pid, (unsigned)r);
+        log_line("usb_pad: %s (%04x:%04x): cannot open: %#x (will retry)", d->path, d->vid, d->pid, (unsigned)r);
         d->h = NULL;
-        return 0;
+        return PROBE_RETRY;
     }
     len = U.ctrl(d->h, 0x80, 0x06, 0x0200, 0, cfg, sizeof cfg, 500);
     if (len <= 0) {
-        log_line("usb_pad: %s (%04x:%04x): no configuration descriptor: %#x", d->path, d->vid, d->pid, (unsigned)len);
+        log_line("usb_pad: %s (%04x:%04x): no configuration descriptor: %#x (will retry)", d->path, d->vid, d->pid, (unsigned)len);
         dev_close(d);
-        return 0;
+        return PROBE_RETRY;
     }
     log_ifaces(d->path, cfg, len);
-    nifs = read_ifaces(cfg, len, ifs, 8);
+    nifs = read_ifaces(cfg, len, ifs, 16);
     if (!choose_iface(d, ifs, nifs)) {
         log_line("usb_pad: %s (%04x:%04x): no controller interface, left alone", d->path, d->vid, d->pid);
         dev_close(d);
-        return 0;
+        return PROBE_IGNORE;
     }
-    if (U.driver_active(d->h, d->iface) == 1) {
-        r = U.detach(d->h, d->iface);
-        log_line("usb_pad: %s: interface %d taken from the system driver: %#x", d->path, d->iface, (unsigned)r);
+    /* Claim the validated controller interface first; only once it succeeds do
+     * we detach companion audio/HID/keyboard interfaces (so real standalone
+     * keyboards or headsets are never disturbed). */
+    if ((r = detach_and_claim(d, d->iface, "controller")) < 0) {
+        log_line("usb_pad: %s: interface %d not claimed: %#x (will retry)", d->path, d->iface, (unsigned)r);
+        dev_close(d);
+        return PROBE_RETRY;
     }
     /* A licensed pad (GameSir Kaleid Flux) also has USB audio interfaces: left
      * alone, the console takes them for a headset and routes sound there,
-     * silencing the TV. Claim them so no sound is sent to the pad. */
+     * silencing the TV. Detach and claim them so no sound is sent to the pad. */
     {
         int off = 0;
 
@@ -684,12 +858,25 @@ static int probe_usbd(usb_dev_t *d, usbd_dev *dev)
             const uint8_t *dsc = cfg + off;
 
             if (dsc[0] < 2 || off + dsc[0] > len) break;
-            if (dsc[1] == 0x04 && dsc[0] >= 9 && dsc[3] == 0 && dsc[5] == 0x01 && dsc[2] != d->iface) {
-                if (U.driver_active(d->h, dsc[2]) == 1) U.detach(d->h, dsc[2]);
-                r = U.claim(d->h, dsc[2]);
-                log_line("usb_pad: %s: audio interface %d claimed (no headset): %#x", d->path, dsc[2], (unsigned)r);
-            }
+            if (dsc[1] == 0x04 && dsc[0] >= 9 && dsc[3] == 0 && dsc[5] == 0x01 && dsc[2] != d->iface)
+                detach_and_claim(d, dsc[2], "audio");
             off += dsc[0];
+        }
+    }
+    /* Companion HID interfaces on a validated controller (e.g. GameSir 3537:1098
+     * exposes 1.0=03/01/01 boot keyboard + 2.0=03/00/00 vendor HID alongside
+     * 0.0=ff/5d/01 X360): detach and claim immediately (before the optional
+     * 0x03EE string probe) so Orbis ukbd never injects arrow keys alongside
+     * the virtual pad's D-pad. For KIND_HID pads, also suppress any companion
+     * HID keyboard interface (03/xx/01). */
+    {
+        int k;
+
+        for (k = 0; k < nifs; k++) {
+            if (ifs[k].kind != KIND_HID || ifs[k].iface == d->iface) continue;
+            if (d->kind == KIND_HID && ifs[k].proto != 0x01) continue;
+            detach_and_claim(d, ifs[k].iface,
+                             ifs[k].proto == 0x01 ? "extra HID keyboard" : "extra HID");
         }
     }
     /* Windows asks every new device for the Microsoft OS string (0xEE); pads
@@ -701,24 +888,6 @@ static int probe_usbd(usb_dev_t *d, usbd_dev *dev)
         r = U.ctrl(d->h, 0x80, 0x06, 0x03EE, 0, os, sizeof os, 500);
         log_line("usb_pad: %s: Microsoft OS string asked: %d", d->path, r);
     }
-    /* An XInput or GIP pad's HID interfaces (the G8 Plus brings a keyboard)
-     * are the same pad: claimed, so the console does not add a keyboard. */
-    if (d->kind != KIND_HID) {
-        int k;
-
-        for (k = 0; k < nifs; k++) {
-            if (ifs[k].kind != KIND_HID) continue;
-            if (U.driver_active(d->h, ifs[k].iface) == 1) U.detach(d->h, ifs[k].iface);
-            r = U.claim(d->h, ifs[k].iface);
-            log_line("usb_pad: %s: extra HID interface %d claimed: %#x", d->path, ifs[k].iface, (unsigned)r);
-        }
-    }
-    if ((r = U.claim(d->h, d->iface)) < 0) {
-        log_line("usb_pad: %s: interface %d not claimed: %#x", d->path, d->iface, (unsigned)r);
-        U.close(d->h);
-        d->h = NULL;
-        return 0;
-    }
     /* A pad silent until asked for a feature report (the DualShock 3: 0xF2):
      * HID GET_REPORT on the control channel. */
     if (d->profile && d->profile->wake_feature) {
@@ -728,23 +897,31 @@ static int probe_usbd(usb_dev_t *d, usbd_dev *dev)
                    feat, 17, 500);
         log_line("usb_pad: %s: feature report %#x asked: %d", d->path, d->profile->wake_feature, r);
     }
+    if (nova_receiver(d)) nova_restore(d);
     pthread_mutex_init(&d->lock, NULL);
     if (pthread_create(&d->thread, NULL, reader, d) != 0) {
         log_line("usb_pad: %s: no reader thread", d->path);
         pthread_mutex_destroy(&d->lock);
         dev_close(d);
-        return 0;
+        return PROBE_RETRY;
     }
     d->thread_on = 1;
-    return 1;
+    return PROBE_OK;
 }
+
+typedef struct {
+    usbd_dev *dev;
+    char      path[32];
+    char      key[48];
+    uint16_t  vid, pid;
+} scan_item_t;
 
 static void scan_usb(usb_pad_mgr_t *mgr)
 {
-    char keys[32][32];
+    scan_item_t items[32];
     usbd_dev **list = NULL;
     long n, i;
-    int k, nkeys = 0;
+    int k, nitems = 0;
 
     if (!U.ok) return;
     n = U.get_list(&list);
@@ -752,28 +929,33 @@ static void scan_usb(usb_pad_mgr_t *mgr)
         log_line("usb_pad: device list %#lx", (unsigned long)n);
         return;
     }
-    for (i = 0; i < n; i++) {
-        usb_dev_t *d;
-        char path[32];
 
-        snprintf(path, sizeof path, "usb:%u.%u", U.bus(list[i]), U.addr(list[i]));
-        if (nkeys < 32) snprintf(keys[nkeys++], sizeof keys[0], "%s", path);
-        if (!(d = new_dev(mgr, path))) continue;
-        if (!probe_usbd(d, list[i])) {
-            mark_seen(mgr, path);
-            continue;
-        }
-        d->active = 1;
-        log_taken(d);
+    /* Pass 1: snapshot every non-hub device by bus.addr:vid:pid so same-address
+     * mode switches (e.g. GameSir 3537:2106 -> 3537:1098 on usb:0.2 within
+     * < 1 s) immediately invalidate old seen/active entries before probing. */
+    for (i = 0; i < n && nitems < 32; i++) {
+        uint8_t dd[64];
+        scan_item_t *it;
+
+        memset(dd, 0, sizeof dd);
+        if (U.get_desc(list[i], dd) < 0) continue;
+        if (dd[4] == 0x09) continue;                /* hub */
+        uint8_t bus = U.bus(list[i]), addr = U.addr(list[i]);
+        it = &items[nitems++];
+        it->dev = list[i];
+        it->vid = le16(dd + 8);
+        it->pid = le16(dd + 10);
+        snprintf(it->path, sizeof it->path, "usb:%u.%u", bus, addr);
+        snprintf(it->key, sizeof it->key, "usb:%u.%u:%04x:%04x", bus, addr, it->vid, it->pid);
     }
-    U.free_list(list, 1);
 
-    /* What is no longer listed has gone; looked at again if it comes back. */
+    /* Purge disappeared or re-enumerated devices before opening new ones. */
     for (i = 0; i < MAX_SEEN; i++) {
         int there = 0;
 
         if (!mgr->seen[i][0]) continue;
-        for (k = 0; k < nkeys && !there; k++) there = strcmp(keys[k], mgr->seen[i]) == 0;
+        for (k = 0; k < nitems && !there; k++)
+            there = strcmp(items[k].key, mgr->seen[i]) == 0;
         if (!there) mgr->seen[i][0] = '\0';
     }
     for (i = 0; i < MAX_USB_DEVS; i++) {
@@ -781,16 +963,93 @@ static void scan_usb(usb_pad_mgr_t *mgr)
         int there = 0;
 
         if (!d->active) continue;
-        for (k = 0; k < nkeys && !there; k++) there = strcmp(keys[k], d->path) == 0;
+        for (k = 0; k < nitems && !there; k++)
+            there = strcmp(items[k].key, d->key) == 0;
+        if (d->nova_hold_until) {
+            /* A scan may omit an unconfigured receiver. Keep the original
+             * handle until the deadline unless we see a replacement PID. */
+            if (there) continue;
+            for (k = 0; k < nitems; ++k)
+                if (!strcmp(items[k].path, d->path)) break;
+            if (k == nitems) continue;
+        }
         if (!there) drop(mgr, d, "disconnected");
+        else ensure_detached(d, "poll");
     }
+
+    /* The XInput reader may have received NO_DEVICE before this scan.
+     * Correlate by address only within the timer window, never by PID alone. */
+    if (mgr->nova_watch_path[0]) {
+        long elapsed = now_ms() - mgr->nova_watch_start;
+        if (elapsed > NOVA_WAIT_MS) mgr->nova_watch_path[0] = 0;
+        for (k = 0; mgr->nova_watch_path[0] && k < nitems; ++k) {
+            if (strcmp(items[k].path, mgr->nova_watch_path)) continue;
+            if (items[k].vid == GAMESIR_VID && items[k].pid == GAMESIR_IDLE_PID) {
+                log_line("nova: %s idle 2106 observed after %ld ms", items[k].path, elapsed);
+                mgr->nova_watch_path[0] = 0;
+            }
+        }
+    }
+
+    /* Pass 2: probe any new bus.addr:vid:pid. */
+    for (k = 0; k < nitems; k++) {
+        const scan_item_t *it = &items[k];
+        usb_dev_t *d;
+        int pr;
+
+        if (it->vid == GAMESIR_VID && it->pid == GAMESIR_IDLE_PID) {
+            if (seen(mgr, it->key)) continue;
+            if (mgr->wake_reset_state == 1) {
+                log_line("usb_pad: %s (3537:2106): GameSir idle/boot receiver after wake; will port-reset once if still idle",
+                         it->path);
+                mgr->wake_reset_state = 2;
+                continue;
+            }
+            if (mgr->wake_reset_state == 2) {
+                usbd_handle *rh = NULL;
+                int rr = U.open(it->dev, &rh);
+                if (rr >= 0 && rh) {
+                    rr = U.reset ? U.reset(rh) : -1;
+                    log_line("usb_pad: %s (3537:2106): post-wake USB port reset rc=%#x",
+                             it->path, (unsigned)rr);
+                    U.close(rh);
+                } else {
+                    log_line("usb_pad: %s (3537:2106): post-wake reset open failed %#x",
+                             it->path, (unsigned)rr);
+                }
+                mgr->wake_reset_state = 3;          /* strictly at most once per wake */
+                continue;
+            }
+            log_line("usb_pad: %s (3537:2106): GameSir idle/boot receiver (waiting for gamepad link)",
+                     it->path);
+            mark_seen(mgr, it->key);
+            continue;
+        }
+
+        if (!(d = new_dev(mgr, it->path, it->key))) continue;
+        d->vid = it->vid;
+        d->pid = it->pid;
+        pr = probe_usbd(d, it->dev);
+        if (pr == PROBE_OK) {
+            d->active = 1;
+            log_taken(d);
+            if (!strcmp(mgr->nova_watch_path, d->path)) mgr->nova_watch_path[0] = 0;
+            if (d->vid == GAMESIR_VID && mgr->wake_reset_state)
+                mgr->wake_reset_state = 3;
+        } else if (pr == PROBE_IGNORE) {
+            mark_seen(mgr, it->key);
+        }
+    }
+    U.free_list(list, 1);
 }
 
 static void poll_dev(usb_pad_mgr_t *mgr, usb_dev_t *d, long now)
 {
     uint8_t buf[REPORT_MAX];
 
-    (void)now;
+    if (d->nova_hold_until && now >= d->nova_hold_until) nova_reconfigure(d);
+    /* A hold or failed restart has no live queue mutex. */
+    if (!d->thread_on) return;
     for (;;) {
         int n = 0;
 
@@ -806,6 +1065,10 @@ static void poll_dev(usb_pad_mgr_t *mgr, usb_dev_t *d, long now)
         handle(mgr, d, buf, n);
     }
     if (d->gone) drop(mgr, d, "stopped answering");
+    else if (d->nova_due && (now >= d->nova_due || (d->nova_sleep_active && !d->turned_off))) {
+        if (!strcmp(mgr->nova_watch_path, d->path)) mgr->nova_watch_path[0] = 0;
+        nova_restore(d);
+    }
 }
 
 static void backend_init(void)
@@ -816,9 +1079,10 @@ static void backend_init(void)
 
 /* ---- the manager ---------------------------------------------------------- */
 
-usb_pad_mgr_t *usb_pad_init(usb_pad_feed_fn on_feed,
-                             usb_pad_attach_fn on_attach,
-                             usb_pad_detach_fn on_detach)
+static usb_pad_mgr_t *usb_pad_init_impl(usb_pad_feed_fn on_feed,
+                                        usb_pad_attach_fn on_attach,
+                                        usb_pad_detach_fn on_detach,
+                                        int is_resume)
 {
     usb_pad_mgr_t *mgr = calloc(1, sizeof(*mgr));
 
@@ -827,9 +1091,24 @@ usb_pad_mgr_t *usb_pad_init(usb_pad_feed_fn on_feed,
     mgr->on_feed = on_feed;
     mgr->on_attach = on_attach;
     mgr->on_detach = on_detach;
+    mgr->wake_reset_state = is_resume ? 1 : 0;
     mgr->last_scan = now_ms();
     scan_usb(mgr);
     return mgr;
+}
+
+usb_pad_mgr_t *usb_pad_init(usb_pad_feed_fn on_feed,
+                             usb_pad_attach_fn on_attach,
+                             usb_pad_detach_fn on_detach)
+{
+    return usb_pad_init_impl(on_feed, on_attach, on_detach, 0);
+}
+
+usb_pad_mgr_t *usb_pad_init_wake(usb_pad_feed_fn on_feed,
+                                  usb_pad_attach_fn on_attach,
+                                  usb_pad_detach_fn on_detach)
+{
+    return usb_pad_init_impl(on_feed, on_attach, on_detach, 1);
 }
 
 void usb_pad_poll(usb_pad_mgr_t *mgr, long now)
@@ -845,13 +1124,82 @@ void usb_pad_poll(usb_pad_mgr_t *mgr, long now)
         if (mgr->devs[i].active) poll_dev(mgr, &mgr->devs[i], now);
 }
 
+usb_disconnect_result usb_pad_disconnect_slot(usb_pad_mgr_t *mgr, int slot)
+{
+    int i;
+
+    if (!mgr || slot < 0 || slot >= MAX_PADS) return USB_DISCONNECT_NONE;
+    for (i = 0; i < MAX_USB_DEVS; i++) {
+        usb_dev_t *d = &mgr->devs[i];
+        pad_output zero;
+
+        if (!d->active || !d->announced || d->slot != slot) continue;
+        memset(&zero, 0, sizeof zero);
+        usb_pad_output(mgr, slot, &zero);
+        if (d->kind == KIND_X360) {
+            x360_set_led(d, 0x00, "disconnect");
+            d->led_off = 1;
+        }
+        d->turned_off = 1;
+        d->ps_latch = (d->st.buttons & PAD_PS) != 0;
+        d->ps_down_at = 0;
+        d->announced = 0;
+        d->slot = -1;
+        /* The Nova speaks wired XInput. Keep the handle and keyboard guard
+         * alive. A USB reset can re-enumerate it and lose turned_off. */
+        int nova = nova_receiver(d);
+        log_line("usb_pad: %s (%04x:%04x): slot %d disconnected; waiting for PS/Home tap or replug",
+                 d->path, d->vid, d->pid, slot);
+        if (mgr->on_detach) mgr->on_detach(slot);
+        if (nova) {
+            long started = now_ms();
+            nova_probe(d);
+            if (d->nova_sleep_active || d->nova_hold_until) {
+                mgr->nova_watch_start = started;
+                snprintf(mgr->nova_watch_path, sizeof mgr->nova_watch_path, "%s", d->path);
+            }
+            if (d->nova_sleep_active) return USB_DISCONNECT_NOVA_SLEEP;
+        }
+        return nova ? USB_DISCONNECT_NOVA : USB_DISCONNECT_GENERIC;
+    }
+    return USB_DISCONNECT_NONE;
+}
+
+int usb_pad_get_off(const usb_pad_mgr_t *mgr, int idx, char *label, size_t max,
+                    uint16_t *vid, uint16_t *pid)
+{
+    int i, found = 0;
+
+    if (!mgr || idx < 0) return 0;
+    for (i = 0; i < MAX_USB_DEVS; i++) {
+        const usb_dev_t *d = &mgr->devs[i];
+        const char *name;
+
+        if (!d->active || !d->turned_off) continue;
+        if (found++ != idx) continue;
+        name = nova_receiver(d) ? "GameSir Nova 2 Lite"
+               : (d->profile ? d->profile->name : k_kind[d->kind]);
+        if (label && max > 0) snprintf(label, max, "%s", name);
+        if (vid) *vid = d->vid;
+        if (pid) *pid = d->pid;
+        return 1;
+    }
+    return 0;
+}
+
 void usb_pad_close(usb_pad_mgr_t *mgr)
 {
     int i;
 
     if (!mgr) return;
-    for (i = 0; i < MAX_USB_DEVS; i++)
-        if (mgr->devs[i].active) drop(mgr, &mgr->devs[i], "closed");
+    for (i = 0; i < MAX_USB_DEVS; i++) {
+        usb_dev_t *d = &mgr->devs[i];
+        if (!d->active) continue;
+        /* Restore before a clean exit while the same receiver is reachable. */
+        if (d->nova_hold_until) nova_reconfigure(d);
+        if (d->nova_due && !d->gone) nova_restore(d);
+        drop(mgr, d, "closed");
+    }
     free(mgr);
 }
 

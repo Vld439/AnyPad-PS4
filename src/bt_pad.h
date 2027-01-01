@@ -34,6 +34,8 @@
 #include "bt_proto.h"
 #include "pad.h"
 
+#include <stddef.h>
+
 typedef struct bt_pad_mgr_s bt_pad_mgr_t;
 typedef void (*bt_pad_feed_fn)(int slot, const pad_state *st);
 typedef void (*bt_pad_attach_fn)(int slot, const char *name);
@@ -63,6 +65,16 @@ int bt_pad_test(bt_pad_mgr_t *mgr, const pad_output *out, long ms);
 
 /* The family the module was started with ("sony", "switch"). */
 const char *bt_pad_family(const bt_pad_mgr_t *mgr);
+
+/* Disconnects the Bluetooth controller currently driving `slot` (zeroes
+ * rumble, detaches its virtual pad, suppresses auto-reattach until the user
+ * taps PS/Home or the Bluetooth link disconnects and reconnects).
+ * Returns 1 if a Bluetooth pad owned `slot`, 0 otherwise. */
+int bt_pad_disconnect_slot(bt_pad_mgr_t *mgr, int slot);
+
+/* Enumerates Bluetooth controllers currently soft-disconnected while their
+ * BT link is still open (idx = 0, 1, ...). Returns 1 if found, 0 otherwise. */
+int bt_pad_get_off(const bt_pad_mgr_t *mgr, int idx, char *label, size_t max);
 
 /* Gives every connected pad its link's capacity back, unregisters, restores
  * the driver's list and closes. The virtual pads are the caller's to remove. */
